@@ -285,6 +285,78 @@ def sync_etf_adj_factor(
     )
 
 
+def sync_etf_adj_factor_from_forward(
+    symbols: list[str],
+    repo: KlineRepository,
+    capset: CapabilitySet,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+) -> tuple[int, list[str]]:
+    """当无 `Cap.ADJ_FACTOR` 权限时, 用不复权与前复权日 K 推导并持久化 ETF 复权因子。
+
+    与 `sync_etf_adj_factor` 写入同一路径 `adj_factor_etf/all.parquet` 与相同 schema,
+    使 `sync_and_persist_etf_daily` 在 Free 档也能产出准确前复权的 `kline_etf_enriched`。
+    """
+    if not symbols or not capset.has(Cap.KLINE_DAILY_BATCH):
+        return 0, []
+
+    limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
+    batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
+    end_dt = end_time or datetime.now()
+    start_dt = start_time or (end_dt - timedelta(days=365))
+
+    chunks = chunked(sorted(set(symbols)), batch_size)
+    derived_parts: list[pl.DataFrame] = []
+    for i, chunk in enumerate(chunks):
+        sleep_between_batches(i * 2, limit.rpm)
+        raw_none = kline_sync.sync_daily_batch(
+            chunk,
+            batch_size=None,
+            start_time=start_dt,
+            end_time=end_dt,
+            adjust="none",
+        )
+        sleep_between_batches(i * 2 + 1, limit.rpm)
+        raw_fwd = kline_sync.sync_daily_batch(
+            chunk,
+            batch_size=None,
+            start_time=start_dt,
+            end_time=end_dt,
+            adjust="forward",
+        )
+        derived = kline_sync.derive_adj_factors_from_forward(raw_none, raw_fwd)
+        if not derived.is_empty():
+            derived_parts.append(derived)
+        if on_chunk_done:
+            on_chunk_done(i + 1, len(chunks))
+
+    if not derived_parts:
+        return 0, []
+
+    new_data = (
+        pl.concat(derived_parts, how="diagonal_relaxed")
+        if len(derived_parts) > 1
+        else derived_parts[0]
+    )
+    affected = sorted(new_data["symbol"].unique().to_list())
+    out = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        existing = pl.read_parquet(out)
+        before = existing.height
+        merged = (
+            pl.concat([existing, new_data], how="diagonal_relaxed")
+            .unique(subset=["symbol", "trade_date"], keep="last")
+            .sort(["symbol", "trade_date"])
+        )
+        kline_sync._atomic_write_parquet(merged, out)
+        return merged.height - before, affected
+
+    kline_sync._atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
+    return new_data.height, affected
+
+
 def sync_and_persist_etf_daily(
     repo: KlineRepository,
     capset: CapabilitySet,
