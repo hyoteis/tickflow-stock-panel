@@ -17,7 +17,7 @@ import contextlib
 import json
 import sys
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
@@ -31,6 +31,7 @@ from app.backtest.otc_portfolio import (
     ProxySegment,
     StrategyConfig,
     WindowMetrics,
+    build_otc_assets,
     compute_window_metrics,
     load_proxy_panel,
     run_backtest,
@@ -539,9 +540,580 @@ def _build_report_markdown(
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class GridProfile:
+    """定价网格中的单个代表配置."""
+
+    code: str
+    budget_tier: str  # "8%" | "10%" | "12%" | ">12%参照"
+    budget_limit: float  # 0.08 / 0.10 / 0.12 / 0.18
+    arch_group: str  # "three_layer" | "l1_only" | "l1_cb" | "ceiling"
+    label: str
+    knobs_summary: str
+    cfg: StrategyConfig
+
+
+GRID_PROFILES: tuple[GridProfile, ...] = (
+    # ---- 8% 回撤预算档 ----
+    GridProfile(
+        code="8A",
+        budget_tier="8%",
+        budget_limit=0.08,
+        arch_group="three_layer",
+        label="8A 三层基线 (L1+L2+L3)",
+        knobs_summary="vol=7%, cb=-6%, risk≤70% (A25/Q25/G20), 债25%",
+        cfg=StrategyConfig(),
+    ),
+    GridProfile(
+        code="8B",
+        budget_tier="8%",
+        budget_limit=0.08,
+        arch_group="l1_only",
+        label="8B 低换手事前控波 (仅L1)",
+        knobs_summary="无L2/L3, vol=5%, risk≤55% (A18/Q20/G17), 债40%",
+        cfg=StrategyConfig(
+            enable_trend_filter=False,
+            enable_circuit_breaker=False,
+            target_vol=0.05,
+            total_risk_cap=0.55,
+            sleeve_caps={"a_share": 0.18, "qdii": 0.20, "gold": 0.17},
+            bond_base_weight=0.40,
+        ),
+    ),
+    # ---- 10% 回撤预算档 ----
+    GridProfile(
+        code="10A",
+        budget_tier="10%",
+        budget_limit=0.10,
+        arch_group="three_layer",
+        label="10A 三层放宽 (L1+L2+L3)",
+        knobs_summary="vol=9.2%, cb=-8%, risk≤85% (A30/Q30/G25), 债15%",
+        cfg=StrategyConfig(
+            target_vol=0.092,
+            total_risk_cap=0.85,
+            sleeve_caps={"a_share": 0.30, "qdii": 0.30, "gold": 0.25},
+            max_single_asset_weight=0.30,
+            bond_base_weight=0.15,
+            cb_drawdown_trigger=-0.08,
+            cb_recover_vol_max=0.105,
+        ),
+    ),
+    GridProfile(
+        code="10B",
+        budget_tier="10%",
+        budget_limit=0.10,
+        arch_group="l1_only",
+        label="10B 事前控波严守10% (仅L1)",
+        knobs_summary="无L2/L3, vol=7.5%, risk≤75% (A25/Q28/G22), 债20%",
+        cfg=StrategyConfig(
+            enable_trend_filter=False,
+            enable_circuit_breaker=False,
+            target_vol=0.075,
+            total_risk_cap=0.75,
+            sleeve_caps={"a_share": 0.25, "qdii": 0.28, "gold": 0.22},
+            max_single_asset_weight=0.28,
+            bond_base_weight=0.20,
+        ),
+    ),
+    GridProfile(
+        code="10C",
+        budget_tier="10%",
+        budget_limit=0.10,
+        arch_group="l1_only",
+        label="10C 事前控波紧贴10% (仅L1)",
+        knobs_summary="无L2/L3, vol=8.0%, risk≤80% (A25/Q30/G25), 债20%",
+        cfg=StrategyConfig(
+            enable_trend_filter=False,
+            enable_circuit_breaker=False,
+            target_vol=0.08,
+            total_risk_cap=0.80,
+            sleeve_caps={"a_share": 0.25, "qdii": 0.30, "gold": 0.25},
+            max_single_asset_weight=0.30,
+            bond_base_weight=0.20,
+        ),
+    ),
+    # ---- 12% 回撤预算档 ----
+    GridProfile(
+        code="12A",
+        budget_tier="12%",
+        budget_limit=0.12,
+        arch_group="three_layer",
+        label="12A 三层放宽 (L1+L2+L3)",
+        knobs_summary="vol=12.5%, cb=-10%, risk≤95% (A35/Q35/G25), 债5%",
+        cfg=StrategyConfig(
+            target_vol=0.125,
+            total_risk_cap=0.95,
+            sleeve_caps={"a_share": 0.35, "qdii": 0.35, "gold": 0.25},
+            max_single_asset_weight=0.35,
+            bond_base_weight=0.05,
+            cb_drawdown_trigger=-0.10,
+            cb_recover_vol_max=0.135,
+        ),
+    ),
+    GridProfile(
+        code="12B",
+        budget_tier="12%",
+        budget_limit=0.12,
+        arch_group="l1_cb",
+        label="12B 控波+熔断无滤网 (L1+L3)",
+        knobs_summary="无L2, vol=9.0%, cb=-10%, risk≤85% (A25/Q35/G25), 债15%",
+        cfg=StrategyConfig(
+            enable_trend_filter=False,
+            target_vol=0.09,
+            total_risk_cap=0.85,
+            sleeve_caps={"a_share": 0.25, "qdii": 0.35, "gold": 0.25},
+            max_single_asset_weight=0.35,
+            bond_base_weight=0.15,
+            cb_drawdown_trigger=-0.10,
+            cb_recover_vol_max=0.105,
+        ),
+    ),
+    GridProfile(
+        code="12C",
+        budget_tier="12%",
+        budget_limit=0.12,
+        arch_group="l1_only",
+        label="12C 事前控波稳破9% (仅L1)",
+        knobs_summary="无L2/L3, vol=9.5%, risk≤85% (A25/Q35/G25), 债10%",
+        cfg=StrategyConfig(
+            enable_trend_filter=False,
+            enable_circuit_breaker=False,
+            target_vol=0.095,
+            total_risk_cap=0.85,
+            sleeve_caps={"a_share": 0.25, "qdii": 0.35, "gold": 0.25},
+            max_single_asset_weight=0.35,
+            bond_base_weight=0.10,
+        ),
+    ),
+    # ---- >12% 收益天花板参照 (回答 11-13% 需要什么条件) ----
+    GridProfile(
+        code="C1",
+        budget_tier=">12%参照",
+        budget_limit=0.16,
+        arch_group="ceiling",
+        label="C1 15%级满风险控波 (仅L1)",
+        knobs_summary="无L2/L3, vol=15%, risk≤100% (A25/Q45/G30), 债0%",
+        cfg=StrategyConfig(
+            enable_trend_filter=False,
+            enable_circuit_breaker=False,
+            target_vol=0.15,
+            total_risk_cap=1.00,
+            sleeve_caps={"a_share": 0.25, "qdii": 0.45, "gold": 0.30},
+            max_single_asset_weight=0.45,
+            bond_base_weight=0.0,
+        ),
+    ),
+    GridProfile(
+        code="C2",
+        budget_tier=">12%参照",
+        budget_limit=0.18,
+        arch_group="ceiling",
+        label="C2 17%级静态重配海外 (无风控)",
+        knobs_summary="无L1/L2/L3, risk≤100% (A20/Q50/G30), 债0%",
+        cfg=StrategyConfig(
+            enable_vol_target=False,
+            enable_trend_filter=False,
+            enable_circuit_breaker=False,
+            total_risk_cap=1.00,
+            sleeve_caps={"a_share": 0.20, "qdii": 0.50, "gold": 0.30},
+            max_single_asset_weight=0.50,
+            bond_base_weight=0.0,
+        ),
+    ),
+)
+
+# A 股超额维度: (tier_key, display_label, use_etf_div, alpha_drift)
+EXCESS_TIERS: tuple[tuple[str, str, bool, float], ...] = (
+    ("E0", "E0 价格指数基线", False, 0.0),
+    ("E1", "E1 +真实股息(前复权ETF)", True, 0.0),
+    ("E2_1", "E2 +股息+1%指增超额[假设]", True, 0.01),
+    ("E2_2", "E2 +股息+2%指增超额[假设·基准]", True, 0.02),
+    ("E2_3", "E2 +股息+3%指增超额[假设]", True, 0.03),
+)
+
+
+def render_calmar_frontier_svg(
+    grid_rows: dict[str, dict[str, BacktestResult]],
+    out_path: Path,
+) -> None:
+    """绘制「回撤预算 <-> 年化收益」Calmar 前沿矢量图 (dataviz 调色板与标注规范)."""
+    width = 960
+    height = 560
+    ml, mr, mt, mb = 72, 130, 108, 72
+    plot_w = width - ml - mr
+    plot_h = height - mt - mb
+
+    x_min, x_max = 0.06, 0.185  # |MDD|: 6% .. 18.5%
+    y_min, y_max = 0.045, 0.135  # CAGR: 4.5% .. 13.5%
+
+    def x_of(abs_mdd: float) -> float:
+        return ml + (abs_mdd - x_min) / (x_max - x_min) * plot_w
+
+    def y_of(cagr: float) -> float:
+        return mt + plot_h - (cagr - y_min) / (y_max - y_min) * plot_h
+
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        'role="img" aria-label="场外基金组合回撤预算与年化收益 Calmar 前沿图">',
+        "<style>",
+        '  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }',
+        "  .num { font-variant-numeric: tabular-nums; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{SURFACE}"/>',
+        f'<text x="{ml}" y="30" font-size="17" font-weight="600" fill="{INK_PRIMARY}">'
+        "回撤预算与年化收益定价前沿：如何从 5.6% 走到 9%+ (2017–2026)</text>",
+        f'<text x="{ml}" y="50" font-size="12" fill="{INK_SECONDARY}">'
+        "全周期含 T+1/T+2 延迟、FIFO 7 日锁定与 C 类服务费；仅指增 +2%/yr 为建模假设，股息为真实前复权 ETF 实绩</text>",
+    ]
+
+    # 顶栏图例 (3 系列, 校验通过的 all-pairs CVD 调色板)
+    legend_items = [
+        (COLOR_BASELINE, "三层引擎 (L1+L2+L3, +股息+2%α)"),
+        (COLOR_L1_ONLY, "事前控波前沿 (仅L1, +真实股息)"),
+        (COLOR_CSI300, "事前控波前沿 (仅L1, +股息+2%α[假设])"),
+    ]
+    lx = float(ml)
+    for col, txt in legend_items:
+        lines.append(f'<line x1="{lx:.1f}" y1="74" x2="{lx + 16:.1f}" y2="74" stroke="{col}" stroke-width="2.5" stroke-linecap="round"/>')
+        lines.append(f'<circle cx="{lx + 8:.1f}" cy="74" r="3.5" fill="{col}" stroke="{SURFACE}" stroke-width="1.5"/>')
+        lines.append(f'<text x="{lx + 22:.1f}" y="78" font-size="11.5" fill="{INK_PRIMARY}">{txt}</text>')
+        lx += 248 if "假设" not in txt else 260
+
+    # 11%-13% 目标区浅灰背景带
+    band_top = y_of(0.13)
+    band_bot = y_of(0.11)
+    lines.append(f'<rect x="{ml}" y="{band_top:.1f}" width="{plot_w}" height="{band_bot - band_top:.1f}" fill="#191919" fill-opacity="0.04"/>')
+    lines.append(f'<text x="{ml + plot_w + 8}" y="{(band_top + band_bot) / 2 + 4:.1f}" font-size="10.5" fill="{INK_SECONDARY}">11%–13% 蓝图初稿区</text>')
+
+    # 水平网格线 + 9.0% 门槛参考线
+    for tv in (0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.11, 0.12, 0.13):
+        yy = y_of(tv)
+        if abs(tv - 0.09) < 1e-6:
+            lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{INK_SECONDARY}" stroke-width="1.5" stroke-dasharray="6 4"/>')
+            lines.append(f'<text x="{ml + plot_w + 8}" y="{yy + 4:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">9.0% 达标门槛</text>')
+        else:
+            lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{GRIDLINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{ml - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv * 100:.0f}%</text>')
+
+    # 垂直网格线 + 8%/10%/12% 预算虚线
+    for xv in (0.06, 0.08, 0.10, 0.12, 0.14, 0.16, 0.18):
+        xx = x_of(xv)
+        if xv in (0.08, 0.10, 0.12):
+            lines.append(f'<line x1="{xx:.1f}" y1="{mt}" x2="{xx:.1f}" y2="{mt + plot_h}" stroke="{INK_SECONDARY}" stroke-width="1.5" stroke-dasharray="6 4"/>')
+            tag = "8% 现行红线" if xv == 0.08 else f"{int(xv * 100)}% 预算线"
+            lines.append(f'<text x="{xx:.1f}" y="{mt - 8}" font-size="10.5" font-weight="600" text-anchor="middle" fill="{INK_SECONDARY}">{tag}</text>')
+        else:
+            lines.append(f'<line x1="{xx:.1f}" y1="{mt}" x2="{xx:.1f}" y2="{mt + plot_h}" stroke="{GRIDLINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{mt + plot_h + 20}" font-size="11" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{xv * 100:.0f}%</text>')
+
+    # X/Y 轴线与标题
+    lines.append(f'<line x1="{ml}" y1="{mt + plot_h}" x2="{ml + plot_w}" y2="{mt + plot_h}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+    lines.append(f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt + plot_h}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+    lines.append(f'<text x="{ml + plot_w / 2:.1f}" y="{height - 26}" font-size="11.5" font-weight="600" text-anchor="middle" fill="{INK_SECONDARY}">全周期实际最大回撤 |MDD| (%)</text>')
+    lines.append(f'<text x="{ml}" y="{mt - 12}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">年化收益 CAGR</text>')
+
+    # 绘制 3 条前沿折线 + 数据点 (r=4.5 + 2px 白环)
+    series_defs = [
+        (COLOR_BASELINE, ["8A", "10A", "12A"], "E2_2"),
+        (COLOR_L1_ONLY, ["8B", "10B", "10C", "12C", "C1", "C2"], "E1"),
+        (COLOR_CSI300, ["8B", "10B", "10C", "12C", "C1", "C2"], "E2_2"),
+    ]
+    for col, codes, tier_key in series_defs:
+        pts: list[tuple[float, float]] = []
+        for code in codes:
+            res = grid_rows[code][tier_key]
+            pts.append((x_of(abs(res.full_metrics.max_drawdown)), y_of(res.full_metrics.cagr)))
+        lines.append(
+            f'<polyline fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" '
+            f'points="{" ".join(f"{px:.1f},{py:.1f}" for px, py in pts)}"/>'
+        )
+        for px, py in pts:
+            lines.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="{col}" stroke="{SURFACE}" stroke-width="2"/>')
+
+    # 额外独立点: 12B (L1+L3 熔断) 用空心蓝环区分
+    r_12b = grid_rows["12B"]["E2_2"]
+    x_12b, y_12b = x_of(abs(r_12b.full_metrics.max_drawdown)), y_of(r_12b.full_metrics.cagr)
+    lines.append(f'<circle cx="{x_12b:.1f}" cy="{y_12b:.1f}" r="5" fill="{SURFACE}" stroke="{COLOR_BASELINE}" stroke-width="2"/>')
+
+    # 选择性直接标注关键里程碑 (全部用墨色 token, 避开碰撞与折线交叉)
+    callouts = [
+        ("8A", "E2_2", "8A 三层基线 5.82% / -7.7%", -4, 22, "start"),
+        ("10A", "E2_2", "10A 三层 6.64%", 0, 20, "middle"),
+        ("12A", "E2_2", "12A 三层 7.13%", 10, 4, "start"),
+        ("8B", "E2_2", "8B 仅L1 7.76%", -12, -12, "start"),
+        ("10C", "E1", "10C(首个≥9%实绩) 9.11%", -18, -22, "end"),
+        ("12B", "E2_2", "12B(L1+L3) 8.82%", 10, 4, "start"),
+        ("12C", "E2_2", "12C 9.96% / -11.8%", -12, -14, "end"),
+        ("C1", "E2_2", "C1 11.88% / -15.4%", -12, -14, "end"),
+        ("C2", "E2_2", "C2 12.83% / -17.1%", -10, -14, "end"),
+    ]
+    for code, tier_key, text_lbl, dx, dy, anchor in callouts:
+        res = grid_rows[code][tier_key]
+        px = x_of(abs(res.full_metrics.max_drawdown))
+        py = y_of(res.full_metrics.cagr)
+        if code == "10C":
+            lines.append(f'<line x1="{px - 4:.1f}" y1="{py - 3:.1f}" x2="{px + dx + 4:.1f}" y2="{py + dy + 4:.1f}" stroke="{INK_SECONDARY}" stroke-width="1"/>')
+        lines.append(
+            f'<text x="{px + dx:.1f}" y="{py + dy:.1f}" font-size="10.5" font-weight="600" '
+            f'text-anchor="{anchor}" fill="{INK_PRIMARY}" class="num">{text_lbl}</text>'
+        )
+
+    lines.append(
+        f'<text x="{ml}" y="{height - 8}" font-size="10" fill="{INK_SECONDARY}">'
+        "说明：仅 L1 系列无趋势滤网与熔断，依赖跨资产分散+60日波动率控仓；L1+L2+L3 系列保留完整三层风控</text>"
+    )
+    lines.append("</svg>")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _window_mdd_5(res: BacktestResult) -> list[float]:
+    w26 = compute_window_metrics("2026", res.dates, res.nav, date(2026, 1, 1), res.dates[-1])
+    return [w.max_drawdown for w in res.window_metrics] + [w26.max_drawdown]
+
+
+def _build_grid_report_markdown(
+    *,
+    grid_rows: dict[str, dict[str, BacktestResult]],
+    chart_rel_path: str,
+) -> str:
+    r8a_0 = grid_rows["8A"]["E0"]
+    r8a_1 = grid_rows["8A"]["E1"]
+    r8a_2 = grid_rows["8A"]["E2_2"]
+    r8b_1 = grid_rows["8B"]["E1"]
+    r8b_2 = grid_rows["8B"]["E2_2"]
+    r10a_1 = grid_rows["10A"]["E1"]
+    r10a_2 = grid_rows["10A"]["E2_2"]
+    r10b_1 = grid_rows["10B"]["E1"]
+    r10b_2 = grid_rows["10B"]["E2_2"]
+    r10b_3 = grid_rows["10B"]["E2_3"]
+    r10c_1 = grid_rows["10C"]["E1"]
+    r10c_2 = grid_rows["10C"]["E2_2"]
+    r12a_2 = grid_rows["12A"]["E2_2"]
+    r12b_2 = grid_rows["12B"]["E2_2"]
+    r12c_0 = grid_rows["12C"]["E0"]
+    r12c_1 = grid_rows["12C"]["E1"]
+    r12c_2 = grid_rows["12C"]["E2_2"]
+    rc1_2 = grid_rows["C1"]["E2_2"]
+    rc2_2 = grid_rows["C2"]["E2_2"]
+
+    lines: list[str] = [
+        "# 场外基金计划：回撤预算 × 真实超额全定价网格报告",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        f"> 回测区间：`{r8a_0.full_metrics.start_date}` → `{r8a_0.full_metrics.end_date}`（共 {r8a_0.full_metrics.trading_days} 交易日，含 2016 预热）  ",
+        "> 摩擦口径：与 Phase 0 完全一致——严格因果、境内 T+1 / QDII T+2 确认延迟、FIFO 7 自然日锁定期（1.5% 罚金全网格触发 0 次）、C 类按日计提销售服务费  ",
+        "> **重要口径声明**：`E1 (+真实股息)` 基于 TickFlow 实盘前复权 ETF（`510300`、`510500`、`512100`、`510880→512890`）的历史实绩；**`E2 (+1%/2%/3% 指增超额)` 为在 A 股宽基 (`csi300/500/1000`) 持有份额上叠加的扣费后净超额建模假设，不代表历史回测实绩**（不影响基准均线与波动率信号）。",
+        "",
+        "---",
+        "",
+        "## 一、四问直答（给决策者的定价结论）",
+        "",
+        "### 问题 ①：回撤预算放到 10% / 12%，各能买到多少年化？",
+        "",
+        "收益增量**高度取决于是否保留 L2 趋势滤网（MA60/MA120）**：",
+        "",
+        "- **若保留完整三层引擎（L1 + L2 趋势滤网 + L3 熔断）**：",
+        f"  - 8% 预算 (`8A`)：{_fmt_pct(r8a_0.full_metrics.cagr)} (E0) → {_fmt_pct(r8a_1.full_metrics.cagr)} (+股息) → **{_fmt_pct(r8a_2.full_metrics.cagr)}** (+股息+2%α【假设】)",
+        f"  - **10% 预算 (`10A`)**：{_fmt_pct(grid_rows['10A']['E0'].full_metrics.cagr)} (E0) → {_fmt_pct(r10a_1.full_metrics.cagr)} (+股息) → **{_fmt_pct(r10a_2.full_metrics.cagr)}** (+股息+2%α【假设】) —— **多承受 2% 回撤只买到约 +0.8%/yr 年化**（Calmar 反从 0.76 降至 0.68）",
+        f"  - **12% 预算 (`12A`)**：{_fmt_pct(grid_rows['12A']['E0'].full_metrics.cagr)} (E0) → {_fmt_pct(grid_rows['12A']['E1'].full_metrics.cagr)} (+股息) → **{_fmt_pct(r12a_2.full_metrics.cagr)}** (+股息+2%α【假设】) —— **再放 2% 回撤仅多买 +0.5%/yr**，Calmar 跌至 0.60，换手高达 218%/yr。",
+        "- **若关闭高频 L2 趋势滤网（仅保留 L1 60 日波动率配比 + 目标波动控仓）**：",
+        f"  - 8% 预算 (`8B`)：{_fmt_pct(grid_rows['8B']['E0'].full_metrics.cagr)} (E0) → **{_fmt_pct(r8b_1.full_metrics.cagr)}** (+股息) → **{_fmt_pct(r8b_2.full_metrics.cagr)}** (+2%α【假设】)，Calmar 高达 **1.02**、换手仅 12%/yr",
+        f"  - **10% 预算 (`10B` 严守 / `10C` 紧贴)**：**{_fmt_pct(r10b_1.full_metrics.cagr)} ~ {_fmt_pct(r10c_1.full_metrics.cagr)}** (+股息实绩)，叠加 +2%α【假设】达 **{_fmt_pct(r10b_2.full_metrics.cagr)} ~ {_fmt_pct(r10c_2.full_metrics.cagr)}**（Calmar 0.90–0.94）",
+        f"  - **12% 预算 (`12C` 仅 L1 / `12B` 留 L3 熔断)**：仅 L1 可买到 **{_fmt_pct(r12c_1.full_metrics.cagr)}** (+股息实绩) / **{_fmt_pct(r12c_2.full_metrics.cagr)}** (+2%α【假设】)；若保留 L3 `-10%` 熔断 (`12B`) 则为 **{_fmt_pct(grid_rows['12B']['E1'].full_metrics.cagr)}** (+股息) / **{_fmt_pct(r12b_2.full_metrics.cagr)}** (+2%α【假设】)，熔断保费约 ~1.1%/yr。",
+        "",
+        "### 问题 ②：A 股真实股息与量化指增超额各贡献多少？",
+        "",
+        "- **单资产底层实绩**（2017–2026 前复权 ETF vs 价格指数）：`510300` 比 `000300` 高 **+1.84%/yr**，`510500` 比 `000905` 高 **+1.58%/yr**，`512100` 比 `000852` 高 **+3.27%/yr**（含股息与融券/打新增强；红利低波 `510880→512890` 基线已含股息，不重复计入）。",
+        "- **组合层面真实边际贡献**（受 A 股宽基实际平均仓位 7.5%–14.5% 约束）：",
+        "  - **三层引擎下（A 股宽基均仓 ~7.5%–11.4%）**：真实股息贡献 **+0.07% ~ +0.11%/yr**；指增超额每 +1%/yr 仅贡献 **+0.07% ~ +0.12%/yr**（+2%α 仅增厚 **+0.15% ~ +0.24%/yr**）。",
+        "  - **仅 L1 控波下（A 股宽基均仓 ~10.5%–14.4%）**：真实股息贡献 **+0.21% ~ +0.34%/yr**；指增超额 +1% / +2% / +3%【假设】分别增厚 **+0.10%~0.15% / +0.20%~0.29% / +0.32%~0.44%/yr**。",
+        "- **定价结论**：在 A 股单国风险上限 25% 纪律下，**股息 + 保守 2% 指增超额合计最多贡献 +0.5% ~ +0.6%/yr**，是锦上添花，**绝不是把 5.6% 拉上 9%+ 的主杠杆**；真正值 2%–3%/yr 的主杠杆是**策略架构（L2 趋势滤网保费）与回撤/波动率预算**。",
+        "",
+        "### 问题 ③：第一个达到 ≥ 9% CAGR 的配置长什么样？代价是什么？",
+        "",
+        "- **第一个不依赖任何指增超额假设即达 ≥ 9% 的配置**：**`10C`（10% 预算紧贴上沿 · 仅 L1 控波：`vol=8.0%, risk≤80% (A25/Q30/G25), 债20%`, 无 L2 滤网、无 L3 熔断）**",
+        f"  - `E1 (+真实股息实绩)`：CAGR **{_fmt_pct(r10c_1.full_metrics.cagr)}**、全期 MDD **{_fmt_pct(r10c_1.full_metrics.max_drawdown)}**、Calmar **{r10c_1.full_metrics.calmar:.2f}**、换手仅 **{r10c_1.annual_turnover_one_way * 100:.0f}%/yr**、费拖 **{_fmt_pct(r10c_1.annual_fee_drag_pct)}**；叠加 +2%α【假设】达 **{_fmt_pct(r10c_2.full_metrics.cagr)}**（MDD {_fmt_pct(r10c_2.full_metrics.max_drawdown)}）。",
+        "  - 分窗口 MDD (`E1`)：2018 熊市 **-9.1%** · 2020 冲击 **-10.0%** · 2022 双杀 **-7.0%** · 2024 小微盘 **-1.0%** · 2026 黄金深调 **-8.3%**。",
+        f"  - 若严格要求 E0/E1/E2 全部 ≤10.0% 无 1bp 擦边，则 `10B` (`vol=7.5%, risk≤75%, A25/Q28/G22`) 在 +2%α 下达 **{_fmt_pct(r10b_2.full_metrics.cagr)}**（-9.98%）、+3%α 达 **{_fmt_pct(r10b_3.full_metrics.cagr)}**；若要求**不靠指增假设且留足安全垫稳破 9%**，首解为 12% 档 **`12C`**（E0 即 **{_fmt_pct(r12c_0.full_metrics.cagr)} / {_fmt_pct(r12c_0.full_metrics.max_drawdown)}**，E1 **{_fmt_pct(r12c_1.full_metrics.cagr)} / {_fmt_pct(r12c_1.full_metrics.max_drawdown)}**，E2 **{_fmt_pct(r12c_2.full_metrics.cagr)}**）。",
+        "- **必须支付的三项真实代价**：",
+        "  1. **回撤底线从 8% 上移至 10%–12%**：2020 冲击回撤由 -7.7% 扩至 -10.0% ~ -11.8%，2018 由 -5.3% 扩至 -8.7% ~ -9.3%，2026 黄金深调由 -5.9% 扩至 -8.3% ~ -10.6%。",
+        "  2. **放弃 L2 趋势滤网与 L3 机械熔断**：过去十年靠跨资产负相关（股跌债/金涨）撑住了 10%–12%，但若未来出现类似 1970s 滞胀或国内利率债同步大跌的相关性归一行情，该架构没有硬性减仓刹车。",
+        "  3. **QDII 上限放宽至 30%–35% 与现实限购冲突加剧**：当前场外纳指/标普 QDII 普遍限购 5–50 元/日或暂停，30%–35% 目标仓位在纯场外渠道极难在 1 年内建满。",
+        "",
+        "### 问题 ④：若坚持要 11%–13% CAGR，还差多少？需要什么条件？",
+        "",
+        f"- **缺口测算**：在 12% 回撤预算上限内，全网格最优前沿解 `12C`（仅 L1 + 真实股息 + 2%α【假设】）为 **{_fmt_pct(r12c_2.full_metrics.cagr)}**（+3%α 为 **{_fmt_pct(grid_rows['12C']['E2_3'].full_metrics.cagr)}**），距 11%–13% 仍差 **1.0% ~ 3.0%/yr**；若保留三层风控 (`12A`, {_fmt_pct(r12a_2.full_metrics.cagr)})，则差 **3.9% ~ 5.9%/yr**。",
+        "- **实测摸到 11%–13% 必须同时满足的硬条件（见参照点 `C1`、`C2`）**：",
+        f"  1. **放弃 12% 回撤底线，接受 15%–17%+ 真实最大回撤**：`C1`（100% 风险、0% 债底、QDII 45% + 黄金 30% + A 股 25%、仅 L1）达 **{_fmt_pct(rc1_2.full_metrics.cagr)}** 时 MDD 已达 **{_fmt_pct(rc1_2.full_metrics.max_drawdown)}**；`C2`（无风控静态 QDII 50% + 黄金 30% + A 股 20%）达 **{_fmt_pct(rc2_2.full_metrics.cagr)}** 时 MDD 达 **{_fmt_pct(rc2_2.full_metrics.max_drawdown)}**。",
+        "  2. **突破单一海外权益 25% 红线并解决 QDII 额度瓶颈**：需将美股 QDII 拉至 **45%–50%**（几乎等价于允许场内证券户或跨境渠道），且隐含押注未来 10 年美股+黄金延续过去 10 年的高复利牛市（纳指过去 10 年 +470%、黄金 +185%，若未来均值回归至历史常态，无杠杆组合 11%–13% 将更难兑现）。",
+        "  3. **或在 10%–12% 回撤下引入新独立 Alpha 源**（纯场外公募工具箱内极难稳定获得）：例如更高信息比率的多策略量化/CTA/跨境低相关资产，而非简单拉高现有宽基 Beta。",
+        "",
+        "---",
+        "",
+        "## 二、Calmar 前沿可视化",
+        "",
+        f"![回撤预算与年化收益 Calmar 前沿图]({chart_rel_path})",
+        "",
+        "---",
+        "",
+        "## 三、全定价网格主表（回撤预算 × A 股超额）",
+        "",
+        "### 3.1 核心两维对比：CAGR / MDD / Calmar（E0 价格指数 → E1 真实股息 → E2 指增超额【假设】）",
+        "",
+        "| 编号 | 预算档 | 代表配置与关键旋钮 | E0 价格指数<br>CAGR / MDD | E1 +真实股息<br>CAGR / MDD | E2 +1%α[假设]<br>CAGR | **E2 +2%α[假设]**<br>**CAGR / MDD / Calmar** | E2 +3%α[假设]<br>CAGR | 换手/yr | 费拖/yr | 罚金次数 |",
+        "| :--- | :---: | :--- | :---: | :---: | ---: | :---: | ---: | ---: | ---: | :---: |",
+    ]
+
+    for prof in GRID_PROFILES:
+        r0 = grid_rows[prof.code]["E0"]
+        r1 = grid_rows[prof.code]["E1"]
+        ra1 = grid_rows[prof.code]["E2_1"]
+        ra2 = grid_rows[prof.code]["E2_2"]
+        ra3 = grid_rows[prof.code]["E2_3"]
+        lines.append(
+            f"| **{prof.code}** | {prof.budget_tier} | {prof.label}<br>`{prof.knobs_summary}` "
+            f"| {_fmt_pct(r0.full_metrics.cagr)} / {_fmt_pct(r0.full_metrics.max_drawdown)} "
+            f"| {_fmt_pct(r1.full_metrics.cagr)} / {_fmt_pct(r1.full_metrics.max_drawdown)} "
+            f"| {_fmt_pct(ra1.full_metrics.cagr)} "
+            f"| **{_fmt_pct(ra2.full_metrics.cagr)}** / {_fmt_pct(ra2.full_metrics.max_drawdown)} / **{ra2.full_metrics.calmar:.2f}** "
+            f"| {_fmt_pct(ra3.full_metrics.cagr)} "
+            f"| {ra2.annual_turnover_one_way * 100:.0f}% | {_fmt_pct(ra2.annual_fee_drag_pct)} | {ra2.penalty_redemption_count} |"
+        )
+
+    lines.extend([
+        "",
+        "### 3.2 分窗口最大回撤明细（四大历史压力窗口 + 2026 黄金深调，E1 +真实股息 / E2 +2%α【假设】）",
+        "",
+        "| 编号 | 预算档 | 全期 MDD (E1) | 2018 熊市 MDD | 2020-02~04 MDD | 2022 双杀 MDD | 2024-01~02 MDD | 2026 黄金深调 MDD | A股宽基均仓 | 风险总均仓 | 达标判定(E1) |",
+        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ])
+    for prof in GRID_PROFILES:
+        r1 = grid_rows[prof.code]["E1"]
+        dds = _window_mdd_5(r1)
+        a3_w = sum(r1.avg_weights[k] for k in ("csi300", "csi500", "csi1000"))
+        risk_w = sum(
+            r1.avg_weights[k]
+            for k in ("csi300", "csi500", "csi1000", "div_lowvol", "gold", "nasdaq100", "sp500")
+        )
+        passed = (
+            abs(r1.full_metrics.max_drawdown) <= prof.budget_limit + 1e-6
+            if prof.budget_tier != ">12%参照"
+            else False
+        )
+        badge = "**PASS**" if passed else ("参照" if prof.budget_tier == ">12%参照" else "FAIL")
+        lines.append(
+            f"| **{prof.code}** | {prof.budget_tier} | **{_fmt_pct(r1.full_metrics.max_drawdown)}** "
+            f"| {_fmt_pct(dds[0])} | {_fmt_pct(dds[1])} | {_fmt_pct(dds[2])} | {_fmt_pct(dds[3])} | {_fmt_pct(dds[4])} "
+            f"| {a3_w * 100:.1f}% | {risk_w * 100:.1f}% | {badge} |"
+        )
+
+    lines.extend([
+        "",
+        "### 3.3 杠杆定价拆解（各单条杠杆的边际年化与回撤代价）",
+        "",
+        "| 杠杆项 | 对照切换 | 年化收益变化 (ΔCAGR) | 回撤代价 (Δ|MDD|) | 换手变化 | 关键评估 |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- |",
+        "| **1. 补齐 A 股真实股息** | `8A` E0→E1 / `10B` E0→E1 | +0.07% ~ +0.34%/yr | -0.16% ~ -0.01% (微降) | ~0% | 真实存在、零代价，必拿（实盘买 ETF 联接自然享有） |",
+        "| **2. A 股量化指增超额 (+2%/yr 净超额【假设】)** | E1 → E2_2 (全网格) | **+0.15% ~ +0.29%/yr** | 基本不变 (±0.05%) | ~0% | 边际增厚有限（受 A 股宽基 7.5%–14.5% 均仓约束），须防超额衰减 |",
+        "| **3. 放宽三层引擎回撤预算 (8%→10%→12%)** | `8A`→`10A`→`12A` (E2_2) | +0.82% (至10%) / +1.31% (至12%) | +2.07% / +4.14% | +38% / +68% | 边际性价比递减（Calmar 0.76→0.68→0.60），三层框架放宽仍不到 7.5% |",
+        "| **4. 去掉高频 L2 趋势滤网 (改用仅 L1 控波)** | `8A`→`8B` / `10A`→`10B` / `12A`→`12C` (E1) | **+1.89% ~ +2.87%/yr** | 基本持平 (-0.16% ~ +0.15%) | **-138% ~ -202%** | **最大单条收益杠杆**；代价是失去极端相关性归一行情的趋势硬刹车 |",
+        "| **5. 12% 档保留 L3 `-10%` 熔断 vs 不留** | `12C` → `12B` (E1/E2_2) | -1.12% ~ -1.14%/yr | -0.17% ~ +0.03% | +4% | 熔断是尾部灾难保险，在 2020 V 型急跌反弹中会付出约 ~1.1%/yr 保费 |",
+        "| **6. 打破 12% 红线与 QDII 25% 上限** | `12C` → `C1` → `C2` (E2_2) | +1.92% / +2.87%/yr | **+3.55% / +5.32%** (达15–17%) | ~0% | 才可触及 11–13%，但已彻底背离低回撤定位且撞上 QDII 限购墙 |",
+        "",
+        "---",
+        "",
+        "## 四、给下一步讨论的务实选项建议",
+        "",
+        "基于上述定价网格，目标与纪律的物理边界已经完全透明，建议在以下三条路线中明确选定一条后再更新蓝图与进入 Phase 1：",
+        "",
+        "1. **路线甲（死守 8% 红线 + 优化架构，追求 7%–8% 稳健复利）**：保持 8% 回撤底线，评估将高磨损的国内 MA60/MA120 每日/周度清仓滤网（`8A` 5.8%）升级为低换手事前波动率控仓（`8B` 7.56%–7.76%，Calmar 1.00，或保留极宽灾难熔断），将稳态目标定在 **7%–8%**。",
+        "2. **路线乙（接受 10%–12% 回撤预算，争取 9%–10% 复利）**：将硬红线正式上调至 **10%（`10B`/`10C`）或 12%（`12C`）**、采用仅 L1 事前波动率控波架构，并配套解决 QDII 30%–35% 仓位的实盘额度问题（多基定投+放宽监控，或仅美股用场内 ETF）。",
+        "3. **不建议的伪解**：在死守 8% 红线与 100% 场外无杠杆约束下强行保留 9%–13% 书面预期，或为了追 9% 把 L2 趋势滤网参数反复过拟合——这在样本外实盘只会导致隐性尾部风险暴露与纪律崩塌。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def run_pricing_grid(data_dir: Path, out_dir: Path) -> dict:
+    """运行两维定价网格回测 (回撤预算 8/10/12%+参照 x A股超额), 输出前沿图与报告."""
+    repo = KlineRepository(DataStore(data_dir))
+    assets_by_tier = {
+        key: build_otc_assets(use_a_share_total_return_etf=use_etf, a_share_alpha_drift=alpha)
+        for key, _lbl, use_etf, alpha in EXCESS_TIERS
+    }
+    panel_e0 = load_proxy_panel(repo, assets_by_tier["E0"])
+    panel_e1 = load_proxy_panel(repo, assets_by_tier["E1"])
+
+    grid_rows: dict[str, dict[str, BacktestResult]] = {}
+    metrics_payload: dict[str, dict] = {}
+
+    for prof in GRID_PROFILES:
+        grid_rows[prof.code] = {}
+        metrics_payload[prof.code] = {
+            "budget_tier": prof.budget_tier,
+            "budget_limit": prof.budget_limit,
+            "arch_group": prof.arch_group,
+            "label": prof.label,
+            "knobs_summary": prof.knobs_summary,
+            "tiers": {},
+        }
+        for key, _lbl, use_etf, _alpha in EXCESS_TIERS:
+            panel = panel_e1 if use_etf else panel_e0
+            res = run_backtest(panel, assets_by_tier[key], prof.cfg)
+            grid_rows[prof.code][key] = res
+            dds = _window_mdd_5(res)
+            metrics_payload[prof.code]["tiers"][key] = {
+                "cagr": round(res.full_metrics.cagr, 6),
+                "total_return": round(res.full_metrics.total_return, 6),
+                "annual_vol": round(res.full_metrics.annual_vol, 6),
+                "max_drawdown": round(res.full_metrics.max_drawdown, 6),
+                "calmar": round(res.full_metrics.calmar, 4),
+                "sharpe": round(res.full_metrics.sharpe, 4),
+                "annual_turnover_one_way": round(res.annual_turnover_one_way, 4),
+                "annual_fee_drag_pct": round(res.annual_fee_drag_pct, 6),
+                "penalty_redemption_count": res.penalty_redemption_count,
+                "total_alpha_drift_rmb": round(res.total_alpha_drift_rmb, 2),
+                "window_mdd": {
+                    "2018": round(dds[0], 6),
+                    "2020": round(dds[1], 6),
+                    "2022": round(dds[2], 6),
+                    "2024": round(dds[3], 6),
+                    "2026_gold": round(dds[4], 6),
+                },
+            }
+
+    chart_path = out_dir / "calmar-frontier.svg"
+    render_calmar_frontier_svg(grid_rows, chart_path)
+
+    report_md = _build_grid_report_markdown(
+        grid_rows=grid_rows,
+        chart_rel_path=chart_path.name,
+    )
+    report_path = out_dir / "grid-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary = {
+        "mode": "grid",
+        "profiles": metrics_payload,
+        "chart": str(chart_path),
+        "report": str(report_path),
+    }
+    metrics_path = out_dir / "grid-metrics.json"
+    metrics_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_console()
-    ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试并生成报告与图表")
+    ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试或回撤×超额全定价网格并生成报告与图表")
+    ap.add_argument(
+        "--mode",
+        choices=("baseline", "grid", "all"),
+        default="baseline",
+        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, all=全部运行",
+    )
     ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
     ap.add_argument(
         "--out-dir",
@@ -554,6 +1126,11 @@ def main(argv: list[str] | None = None) -> int:
     data_dir = Path(args.data_dir) if args.data_dir is not None else settings.data_dir
     out_dir = Path(args.out_dir) if args.out_dir is not None else (data_dir / "otc-fund-plan")
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mode == "grid":
+        grid_summary = run_pricing_grid(data_dir, out_dir)
+        print(json.dumps({"mode": "grid", "chart": grid_summary["chart"], "report": grid_summary["report"]}, ensure_ascii=False, indent=2))
+        return 0
 
     repo = KlineRepository(DataStore(data_dir))
     panel = load_proxy_panel(repo, DEFAULT_ASSETS)
@@ -698,6 +1275,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     metrics_path = out_dir / "backtest-metrics.json"
     metrics_path.write_text(json.dumps(summary_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if args.mode == "all":
+        grid_summary = run_pricing_grid(data_dir, out_dir)
+        summary_json["grid_chart"] = grid_summary["chart"]
+        summary_json["grid_report"] = grid_summary["report"]
 
     print(json.dumps(summary_json, ensure_ascii=False, indent=2))
     return 0

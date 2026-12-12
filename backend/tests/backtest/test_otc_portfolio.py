@@ -24,6 +24,7 @@ from app.backtest.otc_portfolio import (
     ProxySegment,
     StrategyConfig,
     _sell_fifo,
+    build_otc_assets,
     compute_layer1_target_weights,
     compute_trend_multipliers,
     run_backtest,
@@ -382,3 +383,59 @@ def test_splice_price_series_seamless_transition():
     assert prices[5] == pytest.approx(prices[3] * (52.02 / 51.0))
     assert syms[1] == "OLD.SH"
     assert syms[2] == "NEW.SH"
+
+
+def test_alpha_drift_accrues_on_held_shares_without_contaminating_signals():
+    """指增超额建模假设仅作用于持有份额收益, 精确复利计提且不改变基准趋势信号."""
+    dates = _trading_calendar(date(2021, 1, 4), 400)
+    assets_base = (
+        AssetSpec(
+            key="short_bond",
+            label="短债",
+            sleeve="cash",
+            category="cash",
+            segments=(ProxySegment("511880.SH", "etf"),),
+            min_hold_calendar_days=0,
+            annual_service_fee=0.0,
+            annual_alpha_drift=0.0,
+        ),
+    )
+    assets_alpha = (
+        AssetSpec(
+            key="short_bond",
+            label="短债",
+            sleeve="cash",
+            category="cash",
+            segments=(ProxySegment("511880.SH", "etf"),),
+            min_hold_calendar_days=0,
+            annual_service_fee=0.0,
+            annual_alpha_drift=0.02,
+        ),
+    )
+    panel = PricePanel(
+        dates=dates,
+        asset_keys=["short_bond"],
+        prices=np.ones((len(dates), 1), dtype=np.float64),
+        tradable=np.ones((len(dates), 1), dtype=bool),
+    )
+    start_d = dates[130]
+    end_d = min(dates[131:], key=lambda d: abs((d - start_d).days - 365))
+    cal_days = (end_d - start_d).days
+
+    cfg = StrategyConfig(bond_base_weight=0.0, total_risk_cap=0.0, sleeve_caps={})
+    r_base = run_backtest(panel, assets_base, cfg, backtest_start=start_d, backtest_end=end_d, stress_windows=())
+    r_alpha = run_backtest(panel, assets_alpha, cfg, backtest_start=start_d, backtest_end=end_d, stress_windows=())
+
+    expected_nav = 1_000_000.0 * ((1.02) ** (cal_days / 365.0))
+    assert r_base.nav[-1] == pytest.approx(1_000_000.0, rel=1e-12)
+    assert r_alpha.nav[-1] == pytest.approx(expected_nav, rel=1e-9)
+    assert r_alpha.total_alpha_drift_rmb == pytest.approx(expected_nav - 1_000_000.0, rel=1e-9)
+
+    # 验证 build_otc_assets 只对 A 股宽基 (csi300/500/1000) 替换全收益 ETF 与叠加超额, 不重复叠加红利低波
+    built = {a.key: a for a in build_otc_assets(use_a_share_total_return_etf=True, a_share_alpha_drift=0.02)}
+    assert built["csi300"].segments[0].symbol == "510300.SH"
+    assert built["csi500"].segments[0].symbol == "510500.SH"
+    assert built["csi1000"].segments[-1].symbol == "512100.SH"
+    assert built["csi300"].annual_alpha_drift == 0.02
+    assert built["div_lowvol"].annual_alpha_drift == 0.0
+    assert built["gold"].annual_alpha_drift == 0.0

@@ -43,6 +43,9 @@ INDEX_PROXY_SYMBOLS: tuple[str, ...] = (
 
 # 跨资产 ETF 代理 (存于 kline_etf_* + adj_factor_etf)
 ETF_PROXY_SYMBOLS: tuple[str, ...] = (
+    "510300.SH",  # 沪深300ETF华泰柏瑞 (A股宽基含股息全收益代理)
+    "510500.SH",  # 中证500ETF南方 (A股宽基含股息全收益代理)
+    "512100.SH",  # 中证1000ETF南方 (2016-11-04 起, A股宽基含股息全收益代理)
     "518880.SH",  # 黄金ETF华安
     "513100.SH",  # 纳指ETF国泰 (QDII)
     "513500.SH",  # 标普500ETF博时 (QDII)

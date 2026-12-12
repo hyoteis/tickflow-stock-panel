@@ -47,6 +47,8 @@ class AssetSpec:
     min_hold_calendar_days: int = 7  # 0 赎回费所需自然日持有期
     annual_service_fee: float = 0.003  # C 类年化销售服务费 (小数制)
     is_qdii: bool = False  # QDII 使用 MA120 +/-2% 缓冲带主开关
+    # 扣费后净超额年化假设 (仅作用于持有份额收益, 不污染基准均线/波动信号; 仅用于超额情景建模)
+    annual_alpha_drift: float = 0.0
 
 
 # 默认代理资产池映射 (与蓝图 2.1 / Phase 0 数据补齐清单一一对应)
@@ -321,6 +323,43 @@ class BacktestResult:
     avg_weights: dict[str, float]
     full_metrics: WindowMetrics
     window_metrics: list[WindowMetrics]
+    total_alpha_drift_rmb: float = 0.0
+
+
+def build_otc_assets(
+    *,
+    use_a_share_total_return_etf: bool = False,
+    a_share_alpha_drift: float = 0.0,
+    alpha_asset_keys: tuple[str, ...] = ("csi300", "csi500", "csi1000"),
+) -> tuple[AssetSpec, ...]:
+    """按 A 股全收益代理与指增超额假设构建逻辑资产清单 (不修改 DEFAULT_ASSETS).
+
+    - use_a_share_total_return_etf=True: 将沪深300/中证500/中证1000 价格指数替换为
+      实盘前复权 ETF (510300 / 510500 / 000852->512100), 真实计入股息再投资;
+      红利低波 (510880->512890) 已是前复权 ETF, 不重复叠加股息。
+    - a_share_alpha_drift: 在指定 A 股标的持有份额上按自然日叠加扣费后净超额假设
+      (严格作为建模假设标注, 不影响基准趋势/波动信号)。
+    """
+    from dataclasses import replace
+
+    etf_overrides: dict[str, tuple[ProxySegment, ...]] = {
+        "csi300": (ProxySegment("510300.SH", "etf"),),
+        "csi500": (ProxySegment("510500.SH", "etf"),),
+        "csi1000": (
+            ProxySegment("000852.SH", "index"),
+            ProxySegment("512100.SH", "etf", start_date=date(2016, 11, 4)),
+        ),
+    }
+    alpha_set = set(alpha_asset_keys)
+    out: list[AssetSpec] = []
+    for spec in DEFAULT_ASSETS:
+        updated = spec
+        if use_a_share_total_return_etf and spec.key in etf_overrides:
+            updated = replace(updated, segments=etf_overrides[spec.key])
+        if a_share_alpha_drift != 0.0 and spec.key in alpha_set:
+            updated = replace(updated, annual_alpha_drift=a_share_alpha_drift)
+        out.append(updated)
+    return tuple(out)
 
 
 # ================================================================
@@ -895,6 +934,7 @@ def run_backtest(
     cb_events: list[CircuitBreakerEvent] = []
     total_service_fee_rmb = 0.0
     total_penalty_fee_rmb = 0.0
+    total_alpha_drift_rmb = 0.0
     penalty_redemption_count = 0
     locked_sell_blocks = 0
     total_turnover_buy = 0.0
@@ -935,19 +975,26 @@ def run_backtest(
     for step, t in enumerate(range(start_idx, end_idx + 1)):
         today = dates[t]
 
-        # ---- 1. 按自然日计提 C 类销售服务费 ----
+        # ---- 1. 按自然日计提 C 类销售服务费 & (可选)超额漂移假设 ----
         if step > 0:
             cal_days = (today - dates[t - 1]).days
             if cal_days > 0:
                 for a in assets:
-                    if a.annual_service_fee <= 0 or not lots[a.key]:
+                    if not lots[a.key]:
                         continue
-                    fee_frac = a.annual_service_fee * (cal_days / 365.0)
                     p_now = float(prices[t, key_to_idx[a.key]])
-                    for lot in lots[a.key]:
-                        fee_shares = lot.shares * fee_frac
-                        lot.shares -= fee_shares
-                        total_service_fee_rmb += fee_shares * p_now
+                    if a.annual_service_fee > 0:
+                        fee_frac = a.annual_service_fee * (cal_days / 365.0)
+                        for lot in lots[a.key]:
+                            fee_shares = lot.shares * fee_frac
+                            lot.shares -= fee_shares
+                            total_service_fee_rmb += fee_shares * p_now
+                    if a.annual_alpha_drift != 0.0:
+                        alpha_frac = (1.0 + a.annual_alpha_drift) ** (cal_days / 365.0) - 1.0
+                        for lot in lots[a.key]:
+                            alpha_shares = lot.shares * alpha_frac
+                            lot.shares += alpha_shares
+                            total_alpha_drift_rmb += alpha_shares * p_now
 
         # ---- 2. 执行到期挂单 (先卖后买, 模拟同日超级转换 + QDII T+2 延迟) ----
         # 2a) 先执行到期 SELL
@@ -1360,4 +1407,5 @@ def run_backtest(
         avg_weights=avg_weights,
         full_metrics=full_metrics,
         window_metrics=w_metrics,
+        total_alpha_drift_rmb=total_alpha_drift_rmb,
     )
