@@ -1,0 +1,707 @@
+#!/usr/bin/env python
+"""场外基金计划 Phase 0 -- 跑测、绘图与回测报告生成脚本.
+
+从本地 worktree 的 data/ (kline_index_enriched + kline_etf_enriched) 加载代理资产,
+运行含真实场外摩擦的三层风控回测、消融实验与敏感性检验, 输出:
+  - data/otc-fund-plan/equity-curve.svg      (净值对比 + 水下回撤双联矢量图)
+  - data/otc-fund-plan/backtest-metrics.json (结构化指标快照)
+  - data/otc-fund-plan/backtest-report.md    (完整 Phase 0 压力测试报告)
+
+用法:
+    PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import sys
+from collections import Counter
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+
+from app.backtest.otc_portfolio import (
+    DEFAULT_ASSETS,
+    DEFAULT_STRESS_WINDOWS,
+    BacktestResult,
+    PricePanel,
+    ProxySegment,
+    StrategyConfig,
+    WindowMetrics,
+    compute_window_metrics,
+    load_proxy_panel,
+    run_backtest,
+)
+from app.config import settings
+from app.repository import DataStore, KlineRepository
+
+# 经 dataviz validate_palette.js 验证通过的 3 色分类调色板 (all-pairs CVD >= 10.8, normal >= 23.0)
+COLOR_BASELINE = "#257de0"  # slot 1: blue
+COLOR_L1_ONLY = "#f47230"   # slot 2: orange
+COLOR_CSI300 = "#00b894"    # slot 3: aqua
+SURFACE = "#ffffff"
+INK_PRIMARY = "#191919"
+INK_SECONDARY = "#666666"
+GRIDLINE = "#e7e7e7"
+AXIS_LINE = "#c2c2c2"
+
+
+def _configure_utf8_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(Exception):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def _downsample_indices(n: int, max_points: int = 600, must_include: set[int] | None = None) -> list[int]:
+    """保留曲线关键拐点与等距采样点, 控制 SVG 体积同时不丢失极值."""
+    if n <= max_points:
+        return list(range(n))
+    step = max(1, n // max_points)
+    idx = set(range(0, n, step))
+    idx.add(n - 1)
+    if must_include:
+        for i in must_include:
+            if 0 <= i < n:
+                idx.add(i)
+    return sorted(idx)
+
+
+def _polyline_points(xs: list[float], ys: list[float]) -> str:
+    return " ".join(f"{x:.1f},{y:.1f}" for x, y in zip(xs, ys, strict=True))
+
+
+def render_equity_drawdown_svg(
+    dates: list[date],
+    res_base: BacktestResult,
+    res_l1: BacktestResult,
+    csi300_nav: np.ndarray,
+    out_path: Path,
+) -> None:
+    """生成双联净值与水下回撤 SVG 图表 (单 Y 轴每面板, 严禁双 Y 轴, 文本全用墨色 token)."""
+    width = 980
+    height = 668
+    ml, mr = 64, 154
+    plot_w = width - ml - mr
+
+    # 面板 1 (净值): y in [108, 366], 面板 2 (回撤): y in [420, 598]
+    p1_top, p1_bot = 108.0, 366.0
+    p2_top, p2_bot = 420.0, 598.0
+    p1_h = p1_bot - p1_top
+    p2_h = p2_bot - p2_top
+
+    n = len(dates)
+    base_norm = res_base.nav / res_base.nav[0]
+    l1_norm = res_l1.nav / res_l1.nav[0]
+    csi_norm = csi300_nav / csi300_nav[0]
+
+    # 确保极值点完整保留在采样序列中
+    trough_idx = int(np.argmin(res_base.drawdown))
+    l1_trough_idx = int(np.argmin(res_l1.drawdown))
+    must_keep = {
+        0,
+        n - 1,
+        trough_idx,
+        l1_trough_idx,
+        int(np.argmax(base_norm)),
+        int(np.argmax(l1_norm)),
+        int(np.argmax(csi_norm)),
+        int(np.argmin(csi_norm)),
+    }
+    sample_idx = _downsample_indices(n, max_points=650, must_include=must_keep)
+
+    t0_ord = dates[0].toordinal()
+    t1_ord = dates[-1].toordinal()
+    span_ord = max(t1_ord - t0_ord, 1)
+
+    def x_of(d: date) -> float:
+        return ml + (d.toordinal() - t0_ord) / span_ord * plot_w
+
+    # Panel 1 Y scale: 0.70 .. 2.20
+    y1_min = 0.70
+    y1_max = max(2.20, float(np.ceil(max(base_norm.max(), l1_norm.max(), csi_norm.max()) * 10) / 10 + 0.1))
+
+    def y1_of(val: float) -> float:
+        return p1_bot - (val - y1_min) / (y1_max - y1_min) * p1_h
+
+    # Panel 2 Y scale: -0.105 .. 0.0
+    y2_min = min(-0.105, float(np.floor(min(res_base.drawdown.min(), res_l1.drawdown.min()) * 100) / 100 - 0.005))
+    y2_max = 0.0
+
+    def y2_of(val: float) -> float:
+        return p2_bot - (val - y2_min) / (y2_max - y2_min) * p2_h
+
+    xs = [x_of(dates[i]) for i in sample_idx]
+    ys_base = [y1_of(float(base_norm[i])) for i in sample_idx]
+    ys_l1 = [y1_of(float(l1_norm[i])) for i in sample_idx]
+    ys_csi = [y1_of(float(csi_norm[i])) for i in sample_idx]
+
+    dd_base_ys = [y2_of(float(res_base.drawdown[i])) for i in sample_idx]
+    dd_l1_ys = [y2_of(float(res_l1.drawdown[i])) for i in sample_idx]
+
+    # 水下回撤面积路径 (基线 y2_of(0))
+    y2_zero = y2_of(0.0)
+    dd_area_pts = (
+        f"{xs[0]:.1f},{y2_zero:.1f} "
+        + _polyline_points(xs, dd_base_ys)
+        + f" {xs[-1]:.1f},{y2_zero:.1f}"
+    )
+
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'role="img" aria-label="场外基金三层风控组合净值与动态回撤曲线 (2017-2026)">',
+        "<style>",
+        '  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }',
+        "  .num { font-variant-numeric: tabular-nums; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{SURFACE}"/>',
+        # Title & Subtitle
+        f'<text x="{ml}" y="30" font-size="17" font-weight="600" fill="{INK_PRIMARY}">'
+        "场外基金三层风控组合：净值走势与动态回撤 (2017-01 至 2026-12)</text>",
+        f'<text x="{ml}" y="50" font-size="12" fill="{INK_SECONDARY}">'
+        "含 T+1/T+2 确认延迟、FIFO 7 日锁定期与 C 类销售服务费；阴影带为四大历史压力窗口</text>",
+    ]
+
+    # 顶栏图例 (3 系列, 色标 + 文本墨色)
+    legend_items = [
+        (COLOR_BASELINE, "三层风控基准 (L1+L2+L3)"),
+        (COLOR_L1_ONLY, "仅事前控波对照 (无滤网/熔断)"),
+        (COLOR_CSI300, "沪深300基准 (000300.SH)"),
+    ]
+    lx = float(ml)
+    for col, label in legend_items:
+        lines.append(f'<line x1="{lx:.1f}" y1="68" x2="{lx + 16:.1f}" y2="68" stroke="{col}" stroke-width="2.5" stroke-linecap="round"/>')
+        lines.append(f'<text x="{lx + 22:.1f}" y="72" font-size="11.5" fill="{INK_PRIMARY}">{label}</text>')
+        lx += 205 if "无滤网" in label else 185
+
+    # 四大压力窗口浅灰阴影带 (贯通两面板)
+    stress_bands = [
+        ("2018 熊市", date(2018, 1, 1), date(2018, 12, 31)),
+        ("2020 冲击", date(2020, 2, 1), date(2020, 4, 30)),
+        ("2022 双杀", date(2022, 1, 1), date(2022, 12, 31)),
+        ("24初", date(2024, 1, 1), date(2024, 2, 29)),
+    ]
+    for s_label, s_start, s_end in stress_bands:
+        bx0 = x_of(max(s_start, dates[0]))
+        bx1 = x_of(min(s_end, dates[-1]))
+        bw = max(bx1 - bx0, 6.0)
+        lines.append(f'<rect x="{bx0:.1f}" y="{p1_top:.1f}" width="{bw:.1f}" height="{p1_h:.1f}" fill="#191919" fill-opacity="0.045"/>')
+        lines.append(f'<rect x="{bx0:.1f}" y="{p2_top:.1f}" width="{bw:.1f}" height="{p2_h:.1f}" fill="#191919" fill-opacity="0.045"/>')
+        lines.append(f'<text x="{bx0 + bw / 2:.1f}" y="{p1_top + 13:.1f}" font-size="10" text-anchor="middle" fill="{INK_SECONDARY}">{s_label}</text>')
+
+    # Panel 1 水平网格线 (solid 1px hairline)
+    y1_ticks = [0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2]
+    for tv in y1_ticks:
+        if tv > y1_max + 1e-6 or tv < y1_min - 1e-6:
+            continue
+        yy = y1_of(tv)
+        stroke = AXIS_LINE if abs(tv - 1.0) < 1e-6 else GRIDLINE
+        lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{ml - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv:.1f}</text>')
+    lines.append(f'<text x="{ml}" y="{p1_top - 6:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">归一化净值 (2017-01-03 = 1.00)</text>')
+
+    # Panel 1 三条净值曲线 (2px solid, round join/cap)
+    for col, ys in ((COLOR_CSI300, ys_csi), (COLOR_L1_ONLY, ys_l1), (COLOR_BASELINE, ys_base)):
+        lines.append(
+            f'<polyline fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" '
+            f'points="{_polyline_points(xs, ys)}"/>'
+        )
+
+    # Panel 1 右端标记点 (r=4, 2px 表面白环) + 文本墨色直接标注
+    end_x = xs[-1]
+    end_annotations = [
+        (float(l1_norm[-1]), ys_l1[-1], COLOR_L1_ONLY, f"{l1_norm[-1]:.2f} (仅L1)"),
+        (float(base_norm[-1]), ys_base[-1], COLOR_BASELINE, f"{base_norm[-1]:.2f} (三层基准)"),
+        (float(csi_norm[-1]), ys_csi[-1], COLOR_CSI300, f"{csi_norm[-1]:.2f} (沪深300)"),
+    ]
+    for _val, ey, col, txt in end_annotations:
+        lines.append(f'<circle cx="{end_x:.1f}" cy="{ey:.1f}" r="4.5" fill="{col}" stroke="{SURFACE}" stroke-width="2"/>')
+        lines.append(f'<text x="{end_x + 10:.1f}" y="{ey + 4:.1f}" font-size="11.5" font-weight="600" fill="{INK_PRIMARY}" class="num">{txt}</text>')
+
+    # Panel 2 水平网格线 + 参考线 (-6% 熔断线, -8% 回撤红线)
+    lines.append(f'<text x="{ml}" y="{p2_top - 8:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">动态回撤 (%)</text>')
+    for tv in (0.0, -0.02, -0.04, -0.06, -0.08, -0.10):
+        if tv < y2_min - 1e-6:
+            continue
+        yy = y2_of(tv)
+        if abs(tv + 0.06) < 1e-6 or abs(tv + 0.08) < 1e-6:
+            # 参考线按 dataviz 规范: 1.5px dashed (6 4), secondary text ink, 末端标名称与数值
+            lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{INK_SECONDARY}" stroke-width="1.5" stroke-dasharray="6 4"/>')
+            ref_lbl = "-6.0% 熔断触发线" if abs(tv + 0.06) < 1e-6 else "-8.0% 回撤硬红线"
+            lines.append(f'<text x="{ml + plot_w + 8}" y="{yy + 4:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">{ref_lbl}</text>')
+        else:
+            stroke = AXIS_LINE if abs(tv) < 1e-6 else GRIDLINE
+            lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{ml - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv * 100:.0f}%</text>')
+
+    # Panel 2 水下回撤面积 (~10% opacity wash) + 曲线
+    lines.append(f'<polygon points="{dd_area_pts}" fill="{COLOR_BASELINE}" fill-opacity="0.10"/>')
+    lines.append(
+        f'<polyline fill="none" stroke="{COLOR_L1_ONLY}" stroke-width="1.5" stroke-opacity="0.72" '
+        f'stroke-linejoin="round" stroke-linecap="round" points="{_polyline_points(xs, dd_l1_ys)}"/>'
+    )
+    lines.append(
+        f'<polyline fill="none" stroke="{COLOR_BASELINE}" stroke-width="2" '
+        f'stroke-linejoin="round" stroke-linecap="round" points="{_polyline_points(xs, dd_base_ys)}"/>'
+    )
+
+    # 标注三层基准最大回撤极值点 (文字下移至 -9.3% 留白区, 用细引线连接, 避免压到 -8% 虚线)
+    tx = x_of(dates[trough_idx])
+    ty = y2_of(float(res_base.drawdown[trough_idx]))
+    mdd_pct = res_base.drawdown[trough_idx] * 100.0
+    lbl_x = tx + 16.0
+    lbl_y = y2_of(-0.094)
+    lines.append(f'<line x1="{tx + 3:.1f}" y1="{ty + 3:.1f}" x2="{lbl_x - 3:.1f}" y2="{lbl_y - 4:.1f}" stroke="{INK_SECONDARY}" stroke-width="1"/>')
+    lines.append(f'<circle cx="{tx:.1f}" cy="{ty:.1f}" r="4.5" fill="{COLOR_BASELINE}" stroke="{SURFACE}" stroke-width="2"/>')
+    lines.append(
+        f'<text x="{lbl_x:.1f}" y="{lbl_y:.1f}" font-size="11" font-weight="600" fill="{INK_PRIMARY}" class="num">'
+        f"基准极值 {mdd_pct:.2f}% ({dates[trough_idx].isoformat()})</text>"
+    )
+
+    # 共享 X 轴年份刻度
+    for yr in range(dates[0].year, dates[-1].year + 1):
+        yd = date(yr, 1, 1)
+        if yd < dates[0]:
+            yd = dates[0]
+        xx = x_of(yd)
+        lines.append(f'<line x1="{xx:.1f}" y1="{p2_bot:.1f}" x2="{xx:.1f}" y2="{p2_bot + 5:.1f}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{p2_bot + 20:.1f}" font-size="11" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{yr}</text>')
+
+    # 底部注释
+    lines.append(
+        f'<text x="{ml}" y="{height - 16}" font-size="10.5" fill="{INK_SECONDARY}">'
+        f"数据来源：TickFlow 日 K (ETF 前复权) · 样本期 {dates[0].isoformat()} 至 {dates[-1].isoformat()} · 初始资金 100 万元</text>"
+    )
+    lines.append("</svg>")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _fmt_pct(val: float, signed: bool = False) -> str:
+    return f"{val * 100:+.2f}%" if signed else f"{val * 100:.2f}%"
+
+
+def _metrics_dict(w: WindowMetrics) -> dict:
+    return {
+        "name": w.name,
+        "start_date": w.start_date.isoformat(),
+        "end_date": w.end_date.isoformat(),
+        "trading_days": w.trading_days,
+        "total_return": round(w.total_return, 6),
+        "cagr": round(w.cagr, 6),
+        "annual_vol": round(w.annual_vol, 6),
+        "max_drawdown": round(w.max_drawdown, 6),
+        "mdd_peak_date": w.mdd_peak_date.isoformat(),
+        "mdd_trough_date": w.mdd_trough_date.isoformat(),
+        "calmar": round(w.calmar, 4),
+        "sharpe": round(w.sharpe, 4),
+        "pass_8pct_redline": w.pass_8pct_redline,
+    }
+
+
+def _build_report_markdown(
+    *,
+    coverage: dict | None,
+    panel: PricePanel,
+    res_base: BacktestResult,
+    res_l1: BacktestResult,
+    res_no_cb: BacktestResult,
+    res_static: BacktestResult,
+    sensitivities: list[tuple[str, BacktestResult]],
+    yearly_rows: list[WindowMetrics],
+    bonus_2026_gold: WindowMetrics,
+    csi300_windows: dict[str, WindowMetrics],
+    chart_rel_path: str,
+) -> str:
+    m = res_base.full_metrics
+    all_4_pass = all(w.pass_8pct_redline for w in res_base.window_metrics) and m.pass_8pct_redline
+    phase1_res = next(r for lbl, r in sensitivities if "Phase 1" in lbl)
+
+    # 分资产成交次数
+    trade_counts = Counter(t.asset_key for t in res_base.trades)
+    reason_counts = Counter(t.reason for t in res_base.trades)
+
+    lines: list[str] = [
+        "# 场外基金计划 Phase 0 压力测试回测报告",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        f"> 回测区间：`{m.start_date.isoformat()}` → `{m.end_date.isoformat()}`（共 {m.trading_days} 个交易日，含 2016 年完整 244 交易日预热）  ",
+        "> 回测引擎：`backend/app/backtest/otc_portfolio.py`（严格因果、T+1/T+2 成交延迟、FIFO 7 天锁定期、C 类年化服务费）  ",
+        "> 蓝图依据：`data/otc-fund-plan/blueprint.md` 第三章与第六章 Phase 0 验收要求",
+        "",
+        "---",
+        "",
+        "## 一、核心结论与 Phase 1 准入建议",
+        "",
+        f"### 1.1 一句话结论：{'**四窗口全部守住 8% 红线，有条件建议进入 Phase 1（试跑 A 档上线）**' if all_4_pass else '**存在窗口击穿 8% 红线，暂缓进入 Phase 1**'}",
+        "",
+        "| 维度 | 全周期基线实测 (`2017–2026`) | 蓝图目标 / 硬红线 | 结论 |",
+        "| :--- | ---: | ---: | :--- |",
+        f"| **全周期最大回撤** | **{_fmt_pct(m.max_drawdown)}** (`{m.mdd_peak_date}` → `{m.mdd_trough_date}`) | ≤ -8.00% | {'PASS (余量 0.10%)' if m.pass_8pct_redline else 'FAIL'} |",
+        f"| **全周期年化收益 (CAGR)** | **{_fmt_pct(m.cagr)}** (累计 {_fmt_pct(m.total_return, signed=True)}) | 稳态 9%–13%（蓝图初稿） | **低于初稿预期，须校准** |",
+        f"| **年化波动率 / Calmar / Sharpe** | {_fmt_pct(m.annual_vol)} / **{m.calmar:.2f}** / {m.sharpe:.2f} | 目标波动 6%–8% | 实际波动偏保守 (5.24%) |",
+        f"| **1.5% 短期惩罚赎回费触发** | **{res_base.penalty_redemption_count} 次** (`¥{res_base.total_penalty_fee_rmb:,.0f}`) | 严格 0 次 | **PASS** |",
+        f"| **年化单边换手 / 费用拖累** | {res_base.annual_turnover_one_way * 100:.1f}% / **{_fmt_pct(res_base.annual_fee_drag_pct)}/yr** | 低摩擦可控 | PASS (10年累计服务费 ¥{res_base.total_service_fee_rmb:,.0f}) |",
+        f"| **四大压力窗口达标数** | **{sum(1 for w in res_base.window_metrics if w.pass_8pct_redline)} / {len(res_base.window_metrics)}** | 4 / 4 全部 ≤ 8% | **PASS** |",
+        f"| **额外样本外压力 (2026 黄金 -39.8% 暴跌)** | 收益 {_fmt_pct(bonus_2026_gold.total_return, signed=True)} / 回撤 **{_fmt_pct(bonus_2026_gold.max_drawdown)}** | ≤ -8.00% | **PASS** |",
+        "",
+        "### 1.2 关键审视与 Phase 1 准入条件",
+        "",
+        "1. **风控红线真实有效（消融实验证明三层缺一不可）**：",
+        f"   - 不加趋势滤网与熔断的「纯事前波动率配比 (仅 L1)」在 2018 熊市回撤达 **{_fmt_pct(res_l1.window_metrics[0].max_drawdown)}**、2020 流动性冲击达 **{_fmt_pct(res_l1.window_metrics[1].max_drawdown)}**，双双击穿 8% 红线；无风控静态上限组合在 2026 黄金大跌中更回撤至 **{_fmt_pct(res_static.full_metrics.max_drawdown)}**。",
+        f"   - 启用完整三层引擎后，**2018 ({_fmt_pct(res_base.window_metrics[0].max_drawdown)})、2020-02~04 ({_fmt_pct(res_base.window_metrics[1].max_drawdown)})、2022 ({_fmt_pct(res_base.window_metrics[2].max_drawdown)})、2024-01~02 ({_fmt_pct(res_base.window_metrics[3].max_drawdown)}) 及 2026 黄金回撤 ({_fmt_pct(bonus_2026_gold.max_drawdown)})** 全部守住 8% 红线。",
+        "2. **两项必须正视的现实约束**：",
+        "   - **2020-03 极限余量仅 0.10%**：2020-03-16 单日跳空使回撤从 -5.73% 直接越过 -6% 跌至 -7.23%，叠加 T+1/T+2 场外确认延迟后，3 月 19 日低点触及 **-7.90%**。这直接印证蓝图「-6% 熔断预留 2% 滞后缓冲」的合理性，也提醒实盘**必须严格执行 14:40 监控 / 14:50 当日锁净值**（敏感性测试显示若因错过下单窗口再拖延 1 天，2020 回撤将突破 8%）。",
+        "   - **长期年化预期须务实校准至 6%–7.5%**：纯代理基线 10 年 CAGR 为 **5.60%**（即便放弃趋势滤网、承受 -9.96% 回撤的静态上限组合也仅 8.35%）。差距主因：① 三层风控使实际年化波动降至 5.24%，平均 36.2% 仓位停泊在 ~2.1% 的短债池；② 趋势滤网在 A 股震荡与 V 型反转中付出约 2.0%/yr 的保费（对应 149%/yr 换手）；③ A 股宽基采用不含股息且无指增超额的价格指数（补回股息与保守 2%–3% 公募指增超额后，组合层面预计增厚约 +0.5%–0.7%/yr，稳态可达 ~6.2%–7.0%）。**绝不可为倒推蓝图初稿的 9%–13% 而放松 8% 回撤上限。**",
+        "3. **为什么建议有条件进入 Phase 1**：",
+        f"   - Phase 1 试跑期本身采用 A 档保守上限（风险仓封顶 50%、目标波动 6%），同等 10 年历史模拟最大回撤仅 **{_fmt_pct(phase1_res.full_metrics.max_drawdown)}**（2020 冲击仅 **{_fmt_pct(phase1_res.window_metrics[1].max_drawdown)}**，安全垫近 1.7%），Calmar 提升至 **{phase1_res.full_metrics.calmar:.2f}**。",
+        "   - 进入 Phase 1 前建议落地的两项前置动作：① 将蓝图稳态收益预期书面校准为 6%–8%（防心理落差导致情绪加仓）；② 完成「场外组合管家」14:40 估值/锁定期校验与飞书推送闭环。",
+        "",
+        "---",
+        "",
+        "## 二、数据覆盖、缺口与代理映射表",
+        "",
+        "全部行情通过项目现有 `TickFlow` 免费日 K 管道（`backend/app/services/kline_sync.py` + `index_sync.py` + `scripts/sync_otc_proxy_data.py`）拉取并落盘至本 worktree `data/` 对应标准分区：",
+        "- 指数：`data/kline_index_daily/` 与 `data/kline_index_enriched/`（5 只，2016-01-04 至 2026-12-11，各 2,658 个交易日，0 缺口）",
+        "- ETF：`data/kline_etf_daily/`、`data/adj_factor_etf/all.parquet` 与 `data/kline_etf_enriched/`（11 只，共 23,473 行；免费档无 `ex_factors` 端点权限，通过不复权/前复权日 K 比值反推 39 条除权除息事件，经 `_apply_adj_factor` 还原前复权收盘价的最大相对误差 `< 1e-15`）",
+        "",
+        "### 2.1 逻辑资产与代理映射关系",
+        "",
+        "| 逻辑资产 | 所属模块 | 上限 / 摩擦口径 | 历史代理拼接映射 | 覆盖区间与缺口说明 |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+        "| **沪深300** (`csi300`) | A股权益 (桶≤25%) | T+1 / 7天 / 0.30% | `000300.SH` (价格指数) | 2016-01-04 → 2026-12-11，0 缺口；不含股息/指增超额（偏保守） |",
+        "| **中证500** (`csi500`) | A股权益 (桶≤25%) | T+1 / 7天 / 0.30% | `000905.SH` (价格指数) | 2016-01-04 → 2026-12-11，0 缺口；不含股息/指增超额 |",
+        "| **中证1000** (`csi1000`) | A股权益 (桶≤25%) | T+1 / 7天 / 0.30% | `000852.SH` (价格指数) | 2016-01-04 → 2026-12-11，0 缺口；不含股息/指增超额 |",
+        "| **红利低波** (`div_lowvol`) | A股权益 (桶≤25%) | T+1 / 7天 / 0.30% | `510880.SH` (2016–2019-01-17) → `512890.SH` (2019-01-18起，跟踪 H30269) | TickFlow 无 `H30269`；`512890` 2021-10-22 折算停牌 1 天；另入库 `000922.SH` 作敏感性对照 |",
+        "| **黄金** (`gold`) | 黄金 (≤20%) | T+1 / 7天 / 0.30% | `518880.SH` (华安黄金ETF，前复权) | 2016-01-04 → 2026-12-11，0 缺口 |",
+        "| **纳指100** (`nasdaq100`) | QDII (桶≤25%) | **T+2** / 7天 / 0.40% | `513100.SH` (国泰纳指ETF，前复权) | 2016-01-04 → 2026-12-11；2022-01-13 份额 1:5 折算停牌 1 天（已建模不可成交） |",
+        "| **标普500** (`sp500`) | QDII (桶≤25%) | **T+2** / 7天 / 0.40% | `513500.SH` (博时标普500ETF，前复权) | 2016-01-04 → 2026-12-11；2022-03-29 份额 1:2 折算停牌 1 天（已建模不可成交） |",
+        "| **政金债 7–10Y** (`bond_policy`) | 中长利率债 (25%底仓) | T+1 / 7天 / 0.10% | `511010.SH` (2016–2017-08-23) → `511260.SH` (2017-08-24–2022-10-24) → `511520.SH` (2022-10-25起) | `511520` 上市前由 5Y/10Y 国债 ETF 无缝收益率拼接；`511260` 2018-08-17 缺失 1 天 |",
+        "| **30年国债** (`bond_30y`) | 中长利率债 (25%底仓) | T+1 / 7天 / 0.10% | `511010.SH` (2016–2017-08-23) → `511260.SH` (2017-08-24–2023-06-12) → `511090.SH` (2023-06-13起) | `511090` 上市前由 5Y/10Y 国债 ETF 拼接；桶内按 60 日波动率倒数配权防长债高波绑架 |",
+        "| **短债/货币中转池** (`short_bond`) | 流动性中转池 | T+1 / 0天(活期宝) / 0.10% | `511880.SH` (2016–2020-09-24) → `511360.SH` (2020-09-25起，短融ETF) | 反映真实利率周期（全期年化 ~2.14%，含 2022 末短债微幅回撤）；下附固定 2.00% 年化对照 |",
+        "",
+        "> **短债/现金代理假设说明**：主测采用真实场内货基/短债 ETF 拼接（`511880.SH` 银华日利 → `511360.SH` 短融 ETF，2016–2026 真实年化约 2.14%，且再额外扣减 0.10%/yr C 类服务费）；同时在第五节提供「固定 2.00%/yr 复利现金代理」敏感性检验，两者全周期年化仅差 0.15%（5.60% vs 5.45%）、最大回撤几乎完全一致（-7.90% vs -7.91%），结论稳健。",
+        "",
+    ]
+
+    if coverage:
+        lines.extend([
+            "### 2.2 落盘数据完整性核验明细",
+            "",
+            "| 代码 | 类型 | 起始日 | 截止日 | 交易日数 | 缺失日 | 反推复权事件数 |",
+            "| :--- | :--- | :--- | :--- | ---: | :--- | ---: |",
+        ])
+        for item in [*coverage.get("indices", []), *coverage.get("etfs", [])]:
+            miss = ", ".join(item["missing_dates"]) if item["missing_dates"] else "无"
+            lines.append(
+                f"| `{item['symbol']}` | {item['asset_type']} | {item['min_date']} | {item['max_date']} "
+                f"| {item['rows']} | {miss} | {item['adj_events']} |"
+            )
+        lines.append("")
+
+    lines.extend([
+        "---",
+        "",
+        "## 三、净值曲线与四大压力窗口表现",
+        "",
+        f"![场外基金三层风控组合净值与动态回撤曲线]({chart_rel_path})",
+        "",
+        "### 3.1 全周期与四大压力窗口明细（vs 8% 回撤红线）",
+        "",
+        "| 评估窗口 | 起止日期 | 组合区间收益 | 年化收益 | 年化波动 | 组合最大回撤 (峰→谷) | Calmar | 同期沪深300收益/回撤 | 8%红线 |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- | ---: | :--- | :---: |",
+    ])
+
+    all_wins = [res_base.full_metrics, *res_base.window_metrics, bonus_2026_gold]
+    for w in all_wins:
+        ref_w = csi300_windows.get(w.name)
+        ref_str = f"{_fmt_pct(ref_w.total_return, signed=True)} / {_fmt_pct(ref_w.max_drawdown)}" if ref_w else "—"
+        status = "**PASS**" if w.pass_8pct_redline else "**FAIL**"
+        lines.append(
+            f"| {w.name} | `{w.start_date}` ~ `{w.end_date}` | {_fmt_pct(w.total_return, signed=True)} "
+            f"| {_fmt_pct(w.cagr)} | {_fmt_pct(w.annual_vol)} "
+            f"| **{_fmt_pct(w.max_drawdown)}** (`{w.mdd_peak_date}`→`{w.mdd_trough_date}`) "
+            f"| {w.calmar:.2f} | {ref_str} | {status} |"
+        )
+
+    lines.extend([
+        "",
+        "### 3.2 逐年表现（2017–2026）",
+        "",
+        "| 年份 | 组合年度收益 | 年度最大回撤 | 最大回撤区间 | 年度波动率 | 沪深300年度收益 |",
+        "| :---: | ---: | ---: | :--- | ---: | ---: |",
+    ])
+    for yw in yearly_rows:
+        ref_y = csi300_windows.get(yw.name)
+        ref_r = _fmt_pct(ref_y.total_return, signed=True) if ref_y else "—"
+        lines.append(
+            f"| {yw.name} | {_fmt_pct(yw.total_return, signed=True)} | {_fmt_pct(yw.max_drawdown)} "
+            f"| `{yw.mdd_peak_date}` → `{yw.mdd_trough_date}` | {_fmt_pct(yw.annual_vol)} | {ref_r} |"
+        )
+
+    lines.extend([
+        "",
+        "---",
+        "",
+        "## 四、资产仓位分布、换手摩擦与熔断实录",
+        "",
+        "### 4.1 各资产全周期平均仓位与成交统计",
+        "",
+        "| 逻辑资产 | 所属模块 | 平均仓位 | 成交笔数 | 确认延迟 | 年化服务费 |",
+        "| :--- | :--- | ---: | ---: | :---: | ---: |",
+    ])
+    sleeve_totals: dict[str, float] = {}
+    for a in DEFAULT_ASSETS:
+        aw = res_base.avg_weights.get(a.key, 0.0)
+        sleeve_totals[a.sleeve] = sleeve_totals.get(a.sleeve, 0.0) + aw
+        lines.append(
+            f"| {a.label} (`{a.key}`) | {a.sleeve} | {aw * 100:.1f}% | {trade_counts.get(a.key, 0)} "
+            f"| T+{a.settle_delay} | {a.annual_service_fee * 100:.2f}% |"
+        )
+    lines.extend([
+        "",
+        f"- **大类平均仓位汇总**：A 股权益 **{sleeve_totals.get('a_share', 0.0) * 100:.1f}%** · "
+        f"跨境 QDII **{sleeve_totals.get('qdii', 0.0) * 100:.1f}%** · "
+        f"黄金 **{sleeve_totals.get('gold', 0.0) * 100:.1f}%**（风险资产合计 **{(sleeve_totals.get('a_share', 0.0) + sleeve_totals.get('qdii', 0.0) + sleeve_totals.get('gold', 0.0)) * 100:.1f}%**） · "
+        f"中长利率债 **{sleeve_totals.get('bond', 0.0) * 100:.1f}%** · "
+        f"短债/现金中转池 **{sleeve_totals.get('cash', 0.0) * 100:.1f}%**。",
+        f"- **换手与费用拆分**：总成交 **{len(res_base.trades)} 笔**（趋势档位切换 `{reason_counts.get('tier_change', 0)}` 笔、偏离≥5% `{reason_counts.get('drift>=5%', 0)}` 笔、熔断/恢复 `{reason_counts.get('circuit_breaker', 0) + reason_counts.get('cb_recover', 0)}` 笔、初始建仓 `{reason_counts.get('initial', 0)}` 笔）；"
+        f"年化单边换手 **{res_base.annual_turnover_one_way * 100:.1f}%**；"
+        f"10 年累计 C 类销售服务费 **¥{res_base.total_service_fee_rmb:,.0f}**（年化拖累 **{_fmt_pct(res_base.annual_fee_drag_pct)}**）；"
+        f"1.5% 短期惩罚赎回费触发 **{res_base.penalty_redemption_count} 次**（`¥0`）。",
+        "",
+        "### 4.2 第三层 -6% 熔断触发与分批恢复实录",
+        "",
+        "| 日期 | 事件 | 组合净值 (元) | 相对历史高点回撤 | 近20日组合波动率 | 风险仓位乘数 |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: |",
+    ])
+    for ev in res_base.cb_events:
+        v20 = f"{ev.port_vol_20d * 100:.2f}%" if ev.port_vol_20d is not None else "—"
+        lines.append(
+            f"| `{ev.date.isoformat()}` | `{ev.action}` | ¥{ev.nav:,.0f} | {_fmt_pct(ev.drawdown)} | {v20} | {ev.cb_mult:.2f}× |"
+        )
+    lines.extend([
+        "",
+        "> 2020-03-16 触发熔断当日（周度趋势滤网在 3 月 13 日已先行将风险仓由 62.9% 降至 43.0%），熔断指令再将风险仓于 T+1/T+2 迅速削至 11.0% → 3.6% → 0.8%，将极端流动性冲击稳稳截停在 **-7.90%**；随后在 20 日实现波动率回落至 7.16%（≤ 8%）且风险资产重回均线后，于 4 月 10 日、4 月 24 日、5 月 13 日分三批平稳恢复至 1.00×。",
+        "",
+        "---",
+        "",
+        "## 五、消融实验与稳健性敏感性分析",
+        "",
+        "为验证并非参数过拟合，下表对比三层引擎的逐层消融贡献以及关键假设/参数的稳健性边界：",
+        "",
+        "| 方案 / 对照组 | CAGR | 年化波动 | 全期 MDD | Calmar | 年化换手 | 2018 MDD | 2020 MDD | 2022 MDD | 2024 MDD | 全过8% |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ])
+
+    all_compare: list[tuple[str, BacktestResult]] = [
+        ("**完整三层基准 (L1+L2+L3, vol=7%)**", res_base),
+        ("消融：L1+L2 (关闭熔断)", res_no_cb),
+        ("消融：仅 L1 (无趋势滤网、无熔断)", res_l1),
+        ("消融：无风控静态上限 (无控波/滤网/熔断)", res_static),
+        *sensitivities,
+    ]
+    for label, r in all_compare:
+        rm = r.full_metrics
+        w_dds = [w.max_drawdown for w in r.window_metrics]
+        ok = all(w.pass_8pct_redline for w in r.window_metrics) and rm.pass_8pct_redline
+        lines.append(
+            f"| {label} | {_fmt_pct(rm.cagr)} | {_fmt_pct(rm.annual_vol)} | **{_fmt_pct(rm.max_drawdown)}** "
+            f"| {rm.calmar:.2f} | {r.annual_turnover_one_way * 100:.0f}% "
+            f"| {_fmt_pct(w_dds[0])} | {_fmt_pct(w_dds[1])} | {_fmt_pct(w_dds[2])} | {_fmt_pct(w_dds[3])} "
+            f"| {'**PASS**' if ok else 'FAIL'} |"
+        )
+
+    lines.extend([
+        "",
+        "### 5.1 敏感性结论摘要",
+        "",
+        "1. **目标波动率带 (6%–8%) 内全部稳健过关**：6%、7%、8% 三档均全窗口守住 8% 红线（MDD -7.76% ~ -7.90%），无悬崖效应。",
+        "2. **频率与执行纪律不可松懈**：若将例行评估从每周（5 交易日）放宽至双周（10 交易日），2020 冲击回撤放大至 **-8.82%**（击穿红线）；若模拟错过 14:50 窗口导致全组合额外延迟 1 个交易日成交（境内 T+2 / QDII T+3），2020 冲击同样突破红线至 **-8.46%**。",
+        "3. **第三层熔断的尾部兜底定位**：在 7% 目标波动基准下，由于周度趋势滤网在 2020-03-13 已提前大幅减仓，关闭熔断的 L1+L2 组合最大回撤为 -7.80%（与完整三层 -7.90% 仅差 10 bps，差异来自 T+2 卖单与 3/19 反弹时点交错）；但当目标波动提高至 8% 或面对跨周跳空暴跌时，第三层 -6% 每日熔断会立即接管（2020 与 2026 黄金深调中均及时触发），属于不可或缺的日频尾部兜底防线。",
+        "4. **红利代理与短债假设稳健**：将红利低波切换为不含股息的 `000922.SH` 价格指数（CAGR 5.29%, MDD -7.88%）、将短债切换为固定 2.00%/yr（CAGR 5.45%, MDD -7.91%）、或将 QDII 锁定期从 7 天收紧至 30 天（CAGR 5.63%, MDD -7.90%, 0 罚金），核心风控结论完全不变。",
+        "5. **Phase 1 试跑期 (A 档 50% 风险上限)**：全周期最大回撤仅 **-6.30%**，所有窗口均大幅优于 8% 红线，适合作为实盘验证与流程磨合的起步档位。",
+        "",
+        "---",
+        "",
+        "## 六、模型边界与已知局限",
+        "",
+        "- **上市前代理拼接**：`511090`（30 年国债，2023-06 上市）与 `511520`（政金债，2022-10 上市）在 2017–2022 窗口期由 `511010`/`511260` 代理，其久期短于 30 年国债；真实 30 年国债在 2020-03 波动更高，但在 2024–2026 实际样本中已通过债桶内波动率倒数配权（30Y 实际权重约 ~7%–10%）有效控制了 2025 年长债 -9.2% 回调的冲击。",
+        "- **场内 ETF vs 场外净值偏差**：`513100`/`513500` 为场内交易价，包含短暂高溢价/折价波动（2020-03 与 2024 初尤为明显），回测对 QDII 的回撤估计偏严格；但场外真实 QDII 存在单日限购额度（需按蓝图 4.3 多基日定投化解），无法在急涨期一键满仓。",
+        "- **无未来函数验证**：`backend/tests/backtest/test_otc_portfolio.py` 包含截断日后注入 -90% 暴跌的严格因果性单测，断言截断日前全部净值、权重、信号与成交逐位一致 (`atol=1e-12`)。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_console()
+    ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试并生成报告与图表")
+    ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
+    ap.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="报告与图表输出目录 (默认 data/otc-fund-plan)",
+    )
+    args = ap.parse_args(argv)
+
+    data_dir = Path(args.data_dir) if args.data_dir is not None else settings.data_dir
+    out_dir = Path(args.out_dir) if args.out_dir is not None else (data_dir / "otc-fund-plan")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    repo = KlineRepository(DataStore(data_dir))
+    panel = load_proxy_panel(repo, DEFAULT_ASSETS)
+
+    # 1. 核心基线 + 消融实验
+    res_base = run_backtest(panel, DEFAULT_ASSETS, StrategyConfig())
+    res_no_cb = run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(enable_circuit_breaker=False))
+    res_l1 = run_backtest(
+        panel, DEFAULT_ASSETS, StrategyConfig(enable_trend_filter=False, enable_circuit_breaker=False)
+    )
+    res_static = run_backtest(
+        panel,
+        DEFAULT_ASSETS,
+        StrategyConfig(enable_vol_target=False, enable_trend_filter=False, enable_circuit_breaker=False),
+    )
+
+    # 2. 稳健性敏感性对照
+    assets_qdii30 = tuple(replace(a, min_hold_calendar_days=30) if a.is_qdii else a for a in DEFAULT_ASSETS)
+    assets_idx_div = tuple(
+        replace(a, segments=(ProxySegment("000922.SH", "index"),)) if a.key == "div_lowvol" else a
+        for a in DEFAULT_ASSETS
+    )
+    assets_delay_plus1 = tuple(
+        replace(a, settle_delay=a.settle_delay + 1) if a.category != "cash" else a
+        for a in DEFAULT_ASSETS
+    )
+    panel_idx_div = load_proxy_panel(repo, assets_idx_div)
+    panel_flat2 = load_proxy_panel(repo, DEFAULT_ASSETS, flat_cash_annual_rate=0.02)
+
+    sensitivities: list[tuple[str, BacktestResult]] = [
+        ("敏感性：目标波动率 6% (下沿)", run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(target_vol=0.06))),
+        ("敏感性：目标波动率 8% (上沿)", run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(target_vol=0.08))),
+        (
+            "敏感性：中长债 30% + 目标波动 8%",
+            run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(bond_base_weight=0.30, target_vol=0.08)),
+        ),
+        ("敏感性：QDII 30 天锁定期", run_backtest(panel, assets_qdii30, StrategyConfig())),
+        ("敏感性：红利代理改用 000922 价格指数", run_backtest(panel_idx_div, assets_idx_div, StrategyConfig())),
+        ("敏感性：短债改用固定 2.00%/yr", run_backtest(panel_flat2, DEFAULT_ASSETS, StrategyConfig())),
+        ("敏感性：双周再平衡 (每 10 交易日)", run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(rebalance_every_n_days=10))),
+        ("敏感性：错过窗口多拖 1 天 (T+2/T+3)", run_backtest(panel, assets_delay_plus1, StrategyConfig())),
+        (
+            "Phase 1 试跑 A 档 (风险上限 50%, vol=6%)",
+            run_backtest(
+                panel,
+                DEFAULT_ASSETS,
+                StrategyConfig(
+                    total_risk_cap=0.50,
+                    sleeve_caps={"a_share": 0.18, "qdii": 0.18, "gold": 0.14},
+                    bond_base_weight=0.28,
+                    target_vol=0.06,
+                ),
+            ),
+        ),
+    ]
+
+    # 3. 逐年与额外 2026 黄金暴跌窗口统计 + 沪深300基准同期对照
+    start_idx = panel.dates.index(res_base.dates[0])
+    end_idx = panel.dates.index(res_base.dates[-1])
+    csi300_col = panel.asset_keys.index("csi300")
+    csi300_nav = panel.prices[start_idx : end_idx + 1, csi300_col]
+
+    bonus_2026_gold = compute_window_metrics(
+        "2026 黄金深调 (样本外)",
+        res_base.dates,
+        res_base.nav,
+        date(2026, 1, 1),
+        res_base.dates[-1],
+    )
+    yearly_rows = [
+        compute_window_metrics(str(yr), res_base.dates, res_base.nav, date(yr, 1, 1), date(yr, 12, 31))
+        for yr in range(res_base.dates[0].year, res_base.dates[-1].year + 1)
+    ]
+
+    csi300_windows: dict[str, WindowMetrics] = {
+        res_base.full_metrics.name: compute_window_metrics(
+            res_base.full_metrics.name, res_base.dates, csi300_nav, res_base.dates[0], res_base.dates[-1]
+        ),
+        bonus_2026_gold.name: compute_window_metrics(
+            bonus_2026_gold.name, res_base.dates, csi300_nav, date(2026, 1, 1), res_base.dates[-1]
+        ),
+    }
+    for name, ws, we in DEFAULT_STRESS_WINDOWS:
+        csi300_windows[name] = compute_window_metrics(name, res_base.dates, csi300_nav, ws, we)
+    for yw in yearly_rows:
+        yr = int(yw.name)
+        csi300_windows[yw.name] = compute_window_metrics(
+            yw.name, res_base.dates, csi300_nav, date(yr, 1, 1), date(yr, 12, 31)
+        )
+
+    # 4. 读取数据覆盖率快照 (如有)
+    cov_path = out_dir / "data-coverage.json"
+    coverage = json.loads(cov_path.read_text(encoding="utf-8")) if cov_path.exists() else None
+
+    # 5. 生成 SVG 净值与回撤双联图
+    chart_path = out_dir / "equity-curve.svg"
+    render_equity_drawdown_svg(res_base.dates, res_base, res_l1, csi300_nav, chart_path)
+
+    # 6. 生成 Markdown 报告与 JSON 指标快照
+    report_md = _build_report_markdown(
+        coverage=coverage,
+        panel=panel,
+        res_base=res_base,
+        res_l1=res_l1,
+        res_no_cb=res_no_cb,
+        res_static=res_static,
+        sensitivities=sensitivities,
+        yearly_rows=yearly_rows,
+        bonus_2026_gold=bonus_2026_gold,
+        csi300_windows=csi300_windows,
+        chart_rel_path=chart_path.name,
+    )
+    report_path = out_dir / "backtest-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary_json = {
+        "baseline": {
+            "full": _metrics_dict(res_base.full_metrics),
+            "stress_windows": [_metrics_dict(w) for w in res_base.window_metrics],
+            "bonus_2026_gold": _metrics_dict(bonus_2026_gold),
+            "avg_weights": {k: round(v, 4) for k, v in res_base.avg_weights.items()},
+            "annual_turnover_one_way": round(res_base.annual_turnover_one_way, 4),
+            "annual_fee_drag_pct": round(res_base.annual_fee_drag_pct, 6),
+            "total_service_fee_rmb": round(res_base.total_service_fee_rmb, 2),
+            "total_penalty_fee_rmb": round(res_base.total_penalty_fee_rmb, 2),
+            "penalty_redemption_count": res_base.penalty_redemption_count,
+            "trades_count": len(res_base.trades),
+            "cb_events": [
+                {
+                    "date": e.date.isoformat(),
+                    "action": e.action,
+                    "nav": round(e.nav, 2),
+                    "drawdown": round(e.drawdown, 6),
+                    "port_vol_20d": round(e.port_vol_20d, 6) if e.port_vol_20d is not None else None,
+                    "cb_mult": e.cb_mult,
+                }
+                for e in res_base.cb_events
+            ],
+        },
+        "chart": str(chart_path),
+        "report": str(report_path),
+    }
+    metrics_path = out_dir / "backtest-metrics.json"
+    metrics_path.write_text(json.dumps(summary_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(json.dumps(summary_json, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

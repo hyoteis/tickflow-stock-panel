@@ -1,0 +1,384 @@
+"""场外基金跨资产三层风控回测引擎单元测试.
+
+覆盖 CONTRIBUTING.md 回测验证矩阵要求:
+  - 严格因果性 (未来价格剧变不影响截断日前任意净值/权重/信号/成交)
+  - 信号日与成交日分离 (境内 T+1, QDII T+2, 停牌日顺延)
+  - FIFO 7 天自然日锁定期拦截与 1.5% 惩罚赎回费
+  - C 类销售服务费按自然日年化计提
+  - 第一层波动率倒数 + 桶/单资产上限 + 目标波动率缩放
+  - 第二层 MA60/MA120 分档 + QDII MA120 +/-2% 滞回缓冲带
+  - 第三层 -6% 熔断触发与波动率/均线双条件分批恢复
+  - 代理资产无缝收益率拼接
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import numpy as np
+import pytest
+
+from app.backtest.otc_portfolio import (
+    AssetSpec,
+    Lot,
+    PricePanel,
+    ProxySegment,
+    StrategyConfig,
+    _sell_fifo,
+    compute_layer1_target_weights,
+    compute_trend_multipliers,
+    run_backtest,
+    splice_price_series,
+)
+
+
+def _trading_calendar(start: date, count: int) -> list[date]:
+    days: list[date] = []
+    cur = start
+    while len(days) < count:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def _mini_assets() -> tuple[AssetSpec, ...]:
+    return (
+        AssetSpec(
+            key="dom_eq",
+            label="A股代理",
+            sleeve="a_share",
+            category="risk",
+            segments=(ProxySegment("000300.SH", "index"),),
+            settle_delay=1,
+            min_hold_calendar_days=7,
+            annual_service_fee=0.0030,
+        ),
+        AssetSpec(
+            key="qdii_us",
+            label="美股QDII",
+            sleeve="qdii",
+            category="risk",
+            segments=(ProxySegment("513100.SH", "etf"),),
+            settle_delay=2,
+            min_hold_calendar_days=7,
+            annual_service_fee=0.0040,
+            is_qdii=True,
+        ),
+        AssetSpec(
+            key="gold",
+            label="黄金",
+            sleeve="gold",
+            category="risk",
+            segments=(ProxySegment("518880.SH", "etf"),),
+            settle_delay=1,
+            min_hold_calendar_days=7,
+            annual_service_fee=0.0030,
+        ),
+        AssetSpec(
+            key="bond",
+            label="利率债",
+            sleeve="bond",
+            category="bond",
+            segments=(ProxySegment("511520.SH", "etf"),),
+            settle_delay=1,
+            min_hold_calendar_days=7,
+            annual_service_fee=0.0010,
+        ),
+        AssetSpec(
+            key="short_bond",
+            label="短债池",
+            sleeve="cash",
+            category="cash",
+            segments=(ProxySegment("511880.SH", "etf"),),
+            settle_delay=1,
+            min_hold_calendar_days=0,
+            annual_service_fee=0.0010,
+        ),
+    )
+
+
+def _synthetic_panel(n: int = 420, seed: int = 42) -> PricePanel:
+    rng = np.random.default_rng(seed)
+    dates = _trading_calendar(date(2020, 1, 2), n)
+    assets = _mini_assets()
+    m = len(assets)
+    prices = np.ones((n, m), dtype=np.float64)
+    vols = [0.012, 0.014, 0.009, 0.002, 0.0002]
+    drifts = [0.0004, 0.0006, 0.0003, 0.00015, 0.00008]
+    for col in range(m):
+        rets = drifts[col] + vols[col] * rng.standard_normal(n - 1)
+        prices[1:, col] = np.cumprod(1.0 + rets)
+    tradable = np.ones((n, m), dtype=bool)
+    return PricePanel(
+        dates=dates,
+        asset_keys=[a.key for a in assets],
+        prices=prices,
+        tradable=tradable,
+    )
+
+
+def test_strict_causality_no_lookahead():
+    """截断日之后注入极端暴跌 (-90%), 截断日及之前所有净值/权重/成交必须逐位一致."""
+    assets = _mini_assets()
+    panel_orig = _synthetic_panel(n=450, seed=7)
+    bt_start = panel_orig.dates[140]
+    cutoff_idx = 300
+    cutoff_date = panel_orig.dates[cutoff_idx]
+
+    # 构造未来被严重篡改的面板
+    mutated_prices = panel_orig.prices.copy()
+    mutated_prices[cutoff_idx + 1 :, :3] *= 0.10
+    panel_mut = PricePanel(
+        dates=list(panel_orig.dates),
+        asset_keys=list(panel_orig.asset_keys),
+        prices=mutated_prices,
+        tradable=panel_orig.tradable.copy(),
+    )
+
+    cfg = StrategyConfig()
+    res_orig = run_backtest(panel_orig, assets, cfg, backtest_start=bt_start, stress_windows=())
+    res_mut = run_backtest(panel_mut, assets, cfg, backtest_start=bt_start, stress_windows=())
+
+    cut_pos = res_orig.dates.index(cutoff_date)
+    np.testing.assert_allclose(res_orig.nav[: cut_pos + 1], res_mut.nav[: cut_pos + 1], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(res_orig.drawdown[: cut_pos + 1], res_mut.drawdown[: cut_pos + 1], rtol=0, atol=1e-12)
+    for k in res_orig.weights:
+        np.testing.assert_allclose(
+            res_orig.weights[k][: cut_pos + 1], res_mut.weights[k][: cut_pos + 1], rtol=0, atol=1e-12
+        )
+
+    trades_orig = [t for t in res_orig.trades if t.exec_date <= cutoff_date]
+    trades_mut = [t for t in res_mut.trades if t.exec_date <= cutoff_date]
+    assert trades_orig == trades_mut
+
+
+def test_t1_domestic_and_t2_qdii_execution_and_suspension_rollover():
+    """验证境内按 T+1、QDII 按 T+2 收盘价成交, 且停牌日自动顺延至下一可交易日."""
+    assets = _mini_assets()
+    panel = _synthetic_panel(n=200, seed=11)
+    # 制造稳定上升趋势, 确保首日(index 140)即对 dom_eq 与 qdii_us 发出买入信号
+    for col in range(3):
+        panel.prices[:, col] = np.linspace(1.0, 2.0, 200)
+    panel.prices[:, 3] = np.linspace(1.0, 1.05, 200)
+    panel.prices[:, 4] = np.linspace(1.0, 1.02, 200)
+
+    start_idx = 140
+    # 故意让 qdii_us 在 start_idx + 2 (T+2) 停牌, 应顺延到 start_idx + 3 成交
+    panel.tradable[start_idx + 2, 1] = False
+
+    res = run_backtest(
+        panel,
+        assets,
+        StrategyConfig(),
+        backtest_start=panel.dates[start_idx],
+        backtest_end=panel.dates[start_idx + 10],
+        stress_windows=(),
+    )
+    sig_date = panel.dates[start_idx]
+    dom_trades = [t for t in res.trades if t.asset_key == "dom_eq" and t.signal_date == sig_date]
+    qdii_trades = [t for t in res.trades if t.asset_key == "qdii_us" and t.signal_date == sig_date]
+
+    assert len(dom_trades) == 1
+    assert dom_trades[0].exec_date == panel.dates[start_idx + 1]
+    assert dom_trades[0].price == pytest.approx(panel.prices[start_idx + 1, 0], rel=1e-12)
+
+    assert len(qdii_trades) == 1
+    assert qdii_trades[0].exec_date == panel.dates[start_idx + 3]  # T+2 停牌顺延至 T+3
+    assert qdii_trades[0].price == pytest.approx(panel.prices[start_idx + 3, 1], rel=1e-12)
+
+
+def test_fifo_7day_lock_and_penalty_fee():
+    """持有不足 7 自然日时策略层拦截 (0 罚金); 允许强赎时精确扣除 1.5% 惩罚赎回费."""
+    lots = [
+        Lot(shares=100.0, confirm_date=date(2024, 1, 1)),  # 已满 7 天
+        Lot(shares=100.0, confirm_date=date(2024, 1, 6)),  # 仅持 4 天 (受锁)
+    ]
+    exec_d = date(2024, 1, 10)
+
+    # 策略层拦截: 只卖已解锁的 100 份, 拦截另外 50 份, 0 罚金
+    lots_safe = [Lot(item.shares, item.confirm_date) for item in lots]
+    sold, pen_sh, blocked = _sell_fifo(
+        lots_safe, 150.0, exec_d, min_hold_days=7, allow_penalty=False, penalty_rate=0.015
+    )
+    assert sold == pytest.approx(100.0)
+    assert pen_sh == pytest.approx(0.0)
+    assert blocked == pytest.approx(50.0)
+    assert len(lots_safe) == 1 and lots_safe[0].shares == pytest.approx(100.0)
+
+    # 强赎模式: 卖出 150 份, 后 50 份收取 1.5% 惩罚费
+    lots_force = [Lot(item.shares, item.confirm_date) for item in lots]
+    sold_f, pen_sh_f, blocked_f = _sell_fifo(
+        lots_force, 150.0, exec_d, min_hold_days=7, allow_penalty=True, penalty_rate=0.015
+    )
+    assert sold_f == pytest.approx(150.0)
+    assert pen_sh_f == pytest.approx(50.0 * 0.015)
+    assert blocked_f == pytest.approx(0.0)
+
+
+def test_c_class_service_fee_accrual_accuracy():
+    """恒定净值资产持有 1 个自然年, 计提 0.30%/yr C 类服务费后净值与费用精度正确."""
+    dates = _trading_calendar(date(2021, 1, 4), 400)
+    assets = (
+        AssetSpec(
+            key="short_bond",
+            label="短债",
+            sleeve="cash",
+            category="cash",
+            segments=(ProxySegment("511880.SH", "etf"),),
+            min_hold_calendar_days=0,
+            annual_service_fee=0.0030,
+        ),
+    )
+    panel = PricePanel(
+        dates=dates,
+        asset_keys=["short_bond"],
+        prices=np.ones((len(dates), 1), dtype=np.float64),
+        tradable=np.ones((len(dates), 1), dtype=bool),
+    )
+    start_d = dates[130]
+    # 找最接近 +365 自然日的交易日
+    end_d = min(dates[131:], key=lambda d: abs((d - start_d).days - 365))
+    cal_days = (end_d - start_d).days
+
+    res = run_backtest(
+        panel,
+        assets,
+        StrategyConfig(bond_base_weight=0.0, total_risk_cap=0.0, sleeve_caps={}),
+        backtest_start=start_d,
+        backtest_end=end_d,
+        stress_windows=(),
+    )
+    expected_nav = 1_000_000.0 * (1.0 - 0.0030 * (cal_days / 365.0))
+    assert res.nav[-1] == pytest.approx(expected_nav, rel=5e-5)
+    assert res.annual_fee_drag_pct == pytest.approx(0.0030, rel=1e-2)
+
+
+def test_layer1_caps_and_vol_targeting():
+    """验证单资产 <=25%、风险桶上限与组合 7% 事前波动率锁波."""
+    assets = _mini_assets()
+    rng = np.random.default_rng(123)
+    # 高波动环境 (风险资产年化 ~35%)
+    rets = np.column_stack([
+        0.022 * rng.standard_normal(60),
+        0.024 * rng.standard_normal(60),
+        0.018 * rng.standard_normal(60),
+        0.002 * rng.standard_normal(60),
+        0.0002 * rng.standard_normal(60),
+    ])
+    cfg = StrategyConfig(target_vol=0.07, max_single_asset_weight=0.25)
+    w, ex_vol = compute_layer1_target_weights(rets, assets, cfg)
+
+    assert ex_vol > 0.07  # 缩放前高于目标波动率
+    for a in assets:
+        if a.category == "risk":
+            assert w[a.key] <= cfg.max_single_asset_weight + 1e-12
+    # 验证缩放后组合事前波动率 <= target_vol (留极小浮点容差)
+    cov = np.cov(rets, rowvar=False, ddof=1) * 243.0
+    w_vec = np.array([w[a.key] if a.category != "cash" else 0.0 for a in assets])
+    post_vol = float(np.sqrt(w_vec @ cov @ w_vec))
+    assert post_vol <= cfg.target_vol + 1e-4
+    assert sum(w.values()) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_layer2_tiered_trend_and_qdii_hysteresis():
+    """验证境内 MA60/MA120 三档系数与 QDII MA120 +/-2% 缓冲带不来回翻转."""
+    assets = (
+        AssetSpec("dom", "境内", "a_share", "risk", (ProxySegment("000300.SH", "index"),)),
+        AssetSpec("qdii", "QDII", "qdii", "risk", (ProxySegment("513100.SH", "etf"),), is_qdii=True),
+    )
+    n = 160
+    dates = _trading_calendar(date(2022, 1, 4), n)
+    p_dom = np.ones(n, dtype=np.float64) * 100.0
+    # 前 130 天平稳 100 -> 130..144 急涨到 120 (双线上方=1.0) -> 145 跌到 104 (介于 MA60/MA120 间) -> 150 跌到 80 (双线下方=0.0)
+    p_dom[120:145] = 120.0
+    p_dom[145:150] = 104.0  # MA120 ~ 104.1, MA60 ~ 108.3; 改为 106 使 >MA120 且 <MA60
+    p_dom[145:150] = 106.0
+    p_dom[150:] = 80.0
+
+    # QDII: 先稳在 100, 125 日冲到 105 (>1.02*MA120 -> ON=1.0), 130 日回落至 100.5 (仍在 [0.98, 1.02]*MA120 缓冲带内 -> 保持 1.0),
+    # 140 日跌至 90 (<0.98*MA120 -> OFF=0.0), 150 日反抽至 100.5 (仍在缓冲带内 -> 保持 0.0)
+    p_qdii = np.ones(n, dtype=np.float64) * 100.0
+    p_qdii[125:130] = 105.0
+    p_qdii[130:140] = 100.5
+    p_qdii[140:150] = 90.0
+    p_qdii[150:] = 99.0
+
+    panel = PricePanel(
+        dates=dates,
+        asset_keys=["dom", "qdii"],
+        prices=np.column_stack([p_dom, p_qdii]),
+        tradable=np.ones((n, 2), dtype=bool),
+    )
+    mults = compute_trend_multipliers(panel, assets, StrategyConfig())
+    assert mults[140, 0] == 1.0
+    assert mults[146, 0] == 0.5
+    assert mults[155, 0] == 0.0
+
+    assert mults[126, 1] == 1.0
+    assert mults[135, 1] == 1.0  # 缓冲带内保持 ON
+    assert mults[142, 1] == 0.0  # 跌穿 -2% 切 OFF
+    assert mults[155, 1] == 0.0  # 缓冲带内保持 OFF
+
+
+def test_layer3_circuit_breaker_trigger_and_clean_recovery():
+    """验证 -6% 熔断立即触发并在波动率回落 + 站回均线后平滑分 3 批恢复 (不乒乓重复触发)."""
+    assets = _mini_assets()
+    n = 300
+    dates = _trading_calendar(date(2021, 1, 4), n)
+    p = np.ones((n, len(assets)), dtype=np.float64)
+    # 0..170 温和上行 -> 171..178 风险资产同步急跌 -15% 触发 -6% 熔断 -> 179..299 温和稳定回升
+    for col in range(3):
+        p[:171, col] = np.linspace(1.0, 1.35, 171)
+        p[171:179, col] = np.linspace(1.30, 1.05, 8)
+        p[179:, col] = np.linspace(1.06, 1.45, n - 179)
+    p[:, 3] = np.linspace(1.0, 1.06, n)
+    p[:, 4] = np.linspace(1.0, 1.03, n)
+
+    panel = PricePanel(
+        dates=dates,
+        asset_keys=[a.key for a in assets],
+        prices=p,
+        tradable=np.ones((n, len(assets)), dtype=bool),
+    )
+    cfg = StrategyConfig(enable_vol_target=False, enable_trend_filter=False, enable_circuit_breaker=True)
+    res = run_backtest(panel, assets, cfg, backtest_start=dates[140], stress_windows=())
+
+    actions = [e.action for e in res.cb_events]
+    assert "TRIGGER" in actions
+    assert "RECOVERED" in actions
+    assert "RETRIGGER" not in actions  # 温和回升途中不得出现乒乓重复触发
+    assert res.penalty_redemption_count == 0
+
+
+def test_splice_price_series_seamless_transition():
+    """验证代理段切换日无人工跳空, 停牌日标记 tradable=False."""
+    cal = _trading_calendar(date(2023, 6, 8), 7)
+    old_map = {
+        cal[0]: 100.0,
+        cal[1]: 101.0,  # +1%
+        cal[2]: 102.01,  # +1% (切换日, 收益沿用旧代理)
+        cal[3]: 103.0,
+    }
+    new_map = {
+        cal[2]: 50.0,  # 新代理上市首日 (价位不同, 不应导致净值跳空)
+        cal[3]: 51.0,  # +2%
+        # cal[4] 缺失 -> 停牌
+        cal[5]: 52.02,  # 相对 51.0 涨 +2%
+        cal[6]: 52.02,
+    }
+    segs = [
+        (ProxySegment("OLD.SH", "etf", None), old_map),
+        (ProxySegment("NEW.SH", "etf", cal[2]), new_map),
+    ]
+    prices, tradable, syms = splice_price_series(cal, segs)
+
+    assert prices[0] == pytest.approx(1.0)
+    assert prices[1] == pytest.approx(1.01)
+    assert prices[2] == pytest.approx(1.0201)  # 无跳空!
+    assert prices[3] == pytest.approx(1.0201 * (51.0 / 50.0))
+    assert not tradable[4]
+    assert prices[4] == pytest.approx(prices[3])  # 停牌日沿用前净值
+    assert tradable[5]
+    assert prices[5] == pytest.approx(prices[3] * (52.02 / 51.0))
+    assert syms[1] == "OLD.SH"
+    assert syms[2] == "NEW.SH"

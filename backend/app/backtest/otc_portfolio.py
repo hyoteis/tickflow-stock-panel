@@ -1,0 +1,1363 @@
+"""场外基金计划 Phase 0 -- 跨资产低回撤三层风控回测引擎.
+
+严格隔离信号生成与成交模拟, 杜绝未来函数:
+  - 信号日 t 仅使用 <= t 的收盘价、均线、波动率与组合净值
+  - 境内基金按 T+1 收盘净值成交; QDII 按 T+2 收盘净值成交
+  - FIFO 持仓批次追踪自然日持有期, 策略层拦截 <7 天赎回 (防止触发 1.5% 惩罚费)
+  - 按实际自然日逐日计提 C 类销售服务费 (销售服务费按年化 / 365 折算)
+  - 常规再平衡按每 5 个交易日例行评估, 单资产偏离 >= 5% 或趋势档位变化才调仓
+  - 任意交易日总净值回撤触及 -6% 时立即触发熔断 (风险仓位减半转入短债池),
+    恢复须同时满足近 20 日组合波动率回落与资产站回均线, 分 3 批恢复.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from typing import Literal
+
+import numpy as np
+
+from app.repository import KlineRepository
+
+TRADING_DAYS_PER_YEAR = 243.0
+
+AssetCategory = Literal["risk", "bond", "cash"]
+
+
+@dataclass(frozen=True)
+class ProxySegment:
+    """单一逻辑资产的历史代理映射段 (支持上市前无缝收益率拼接)."""
+
+    symbol: str
+    asset_type: Literal["index", "etf"]
+    start_date: date | None = None  # None 表示从数据起点开始
+
+
+@dataclass(frozen=True)
+class AssetSpec:
+    """组合中单个逻辑资产的配置与场外摩擦参数."""
+
+    key: str
+    label: str
+    sleeve: str
+    category: AssetCategory
+    segments: tuple[ProxySegment, ...]
+    settle_delay: int = 1  # 成交延迟交易日数: 境内 T+1, QDII T+2
+    min_hold_calendar_days: int = 7  # 0 赎回费所需自然日持有期
+    annual_service_fee: float = 0.003  # C 类年化销售服务费 (小数制)
+    is_qdii: bool = False  # QDII 使用 MA120 +/-2% 缓冲带主开关
+
+
+# 默认代理资产池映射 (与蓝图 2.1 / Phase 0 数据补齐清单一一对应)
+DEFAULT_ASSETS: tuple[AssetSpec, ...] = (
+    # ---- A 股权益 sleeve (稳态合计上限 25%) ----
+    AssetSpec(
+        key="csi300",
+        label="沪深300",
+        sleeve="a_share",
+        category="risk",
+        segments=(ProxySegment("000300.SH", "index"),),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    ),
+    AssetSpec(
+        key="csi500",
+        label="中证500",
+        sleeve="a_share",
+        category="risk",
+        segments=(ProxySegment("000905.SH", "index"),),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    ),
+    AssetSpec(
+        key="csi1000",
+        label="中证1000",
+        sleeve="a_share",
+        category="risk",
+        segments=(ProxySegment("000852.SH", "index"),),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    ),
+    AssetSpec(
+        key="div_lowvol",
+        label="红利低波",
+        sleeve="a_share",
+        category="risk",
+        segments=(
+            ProxySegment("510880.SH", "etf"),
+            ProxySegment("512890.SH", "etf", start_date=date(2019, 1, 18)),
+        ),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    ),
+    # ---- 黄金 sleeve (稳态上限 20%) ----
+    AssetSpec(
+        key="gold",
+        label="黄金ETF",
+        sleeve="gold",
+        category="risk",
+        segments=(ProxySegment("518880.SH", "etf"),),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    ),
+    # ---- 跨境 QDII sleeve (稳态合计上限 25%) ----
+    AssetSpec(
+        key="nasdaq100",
+        label="纳指100 QDII",
+        sleeve="qdii",
+        category="risk",
+        segments=(ProxySegment("513100.SH", "etf"),),
+        settle_delay=2,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0040,
+        is_qdii=True,
+    ),
+    AssetSpec(
+        key="sp500",
+        label="标普500 QDII",
+        sleeve="qdii",
+        category="risk",
+        segments=(ProxySegment("513500.SH", "etf"),),
+        settle_delay=2,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0040,
+        is_qdii=True,
+    ),
+    # ---- 中长利率债压舱石 sleeve (稳态 25%) ----
+    AssetSpec(
+        key="bond_policy",
+        label="政金债(7-10Y)",
+        sleeve="bond",
+        category="bond",
+        segments=(
+            ProxySegment("511010.SH", "etf"),
+            ProxySegment("511260.SH", "etf", start_date=date(2017, 8, 24)),
+            ProxySegment("511520.SH", "etf", start_date=date(2022, 10, 25)),
+        ),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0010,
+    ),
+    AssetSpec(
+        key="bond_30y",
+        label="30年国债",
+        sleeve="bond",
+        category="bond",
+        segments=(
+            ProxySegment("511010.SH", "etf"),
+            ProxySegment("511260.SH", "etf", start_date=date(2017, 8, 24)),
+            ProxySegment("511090.SH", "etf", start_date=date(2023, 6, 13)),
+        ),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0010,
+    ),
+    # ---- 短债 / 活期宝中转池 ----
+    AssetSpec(
+        key="short_bond",
+        label="短债/货币中转池",
+        sleeve="cash",
+        category="cash",
+        segments=(
+            ProxySegment("511880.SH", "etf"),
+            ProxySegment("511360.SH", "etf", start_date=date(2020, 9, 25)),
+        ),
+        settle_delay=1,
+        min_hold_calendar_days=0,  # 活期宝/超短债超级转换中转站无 7 天惩罚锁
+        annual_service_fee=0.0010,
+    ),
+)
+
+
+@dataclass(frozen=True)
+class StrategyConfig:
+    """三层风控与场外摩擦参数."""
+
+    initial_capital: float = 1_000_000.0
+    # Layer 1: 事前波动率配比
+    vol_window: int = 60
+    vol_floor: float = 0.05  # 防止极低波动资产权重畸高
+    target_vol: float = 0.07  # 组合目标年化波动率 (蓝图 6%-8% 中值)
+    max_single_asset_weight: float = 0.25
+    total_risk_cap: float = 0.70  # 蓝图稳态风险上限 65%-75%
+    sleeve_caps: dict[str, float] = field(
+        default_factory=lambda: {"a_share": 0.25, "qdii": 0.25, "gold": 0.20}
+    )
+    bond_base_weight: float = 0.25  # 蓝图中长债底仓 20%-35%
+    bond_vol_floor: float = 0.015
+    # Layer 2: 分档趋势滤网
+    ma_fast: int = 60
+    ma_slow: int = 120
+    qdii_ma_buffer: float = 0.02  # +/-2% 滞回缓冲带
+    # 再平衡节奏与偏离阈值
+    rebalance_every_n_days: int = 5  # 每 5 个交易日例行评估 (约每周一次)
+    drift_threshold: float = 0.05  # 单资产偏离 >= 5% 或档位变化才执行
+    # Layer 3: -6% 总回撤熔断
+    cb_drawdown_trigger: float = -0.06
+    cb_cut_multiplier: float = 0.50
+    cb_recover_vol_window: int = 20
+    cb_recover_vol_max: float = 0.08
+    cb_recover_steps: tuple[float, ...] = (0.67, 0.84, 1.00)
+    cb_step_cooldown_days: int = 10  # 每次恢复阶梯至少间隔 10 个交易日
+    # 惩罚赎回费
+    penalty_redemption_fee: float = 0.015
+    # 可选: 用固定年化收益率替代短债 ETF 序列 (如 0.02 作敏感性对照)
+    flat_cash_annual_rate: float | None = None
+    # 是否启用三层引擎 (用于消融对照实验)
+    enable_vol_target: bool = True
+    enable_trend_filter: bool = True
+    enable_circuit_breaker: bool = True
+
+
+@dataclass
+class PricePanel:
+    """对齐到统一交易日历的价格与可交易状态矩阵."""
+
+    dates: list[date]
+    asset_keys: list[str]
+    prices: np.ndarray  # shape (T, M), 前复权 / 拼接后净值
+    tradable: np.ndarray  # shape (T, M), bool, 停牌/无成交日为 False
+    source_symbol: dict[str, list[str]] = field(default_factory=dict)
+
+
+@dataclass
+class Lot:
+    """FIFO 份额批次."""
+
+    shares: float
+    confirm_date: date
+
+
+@dataclass
+class PendingOrder:
+    """在途场外申赎指令 (信号日下单, T+1/T+2 收盘净值成交)."""
+
+    asset_key: str
+    side: Literal["BUY", "SELL"]
+    signal_idx: int
+    exec_idx: int
+    shares: float = 0.0  # SELL 目标份额
+    cash_amount: float = 0.0  # BUY 目标金额 (已从现金/短债预留)
+    reason: str = ""
+    allow_penalty: bool = False
+    funded_at_idx: int = -1  # 资金从短债划出的交易日索引 (QDII 买入在 t+1 扣款, t+2 确认)
+    funded: bool = False
+
+
+@dataclass
+class TradeEvent:
+    """已成交的场外申赎记录."""
+
+    signal_date: date
+    exec_date: date
+    asset_key: str
+    side: Literal["BUY", "SELL"]
+    amount: float
+    shares: float
+    price: float
+    penalty_fee: float
+    reason: str
+
+
+@dataclass
+class CircuitBreakerEvent:
+    """熔断触发 / 恢复日志."""
+
+    date: date
+    action: str  # "TRIGGER" | "STEP_UP" | "RECOVERED" | "RETRIGGER"
+    nav: float
+    drawdown: float
+    port_vol_20d: float | None
+    cb_mult: float
+
+
+@dataclass
+class WindowMetrics:
+    """单区间绩效与风控指标."""
+
+    name: str
+    start_date: date
+    end_date: date
+    trading_days: int
+    total_return: float
+    cagr: float
+    annual_vol: float
+    max_drawdown: float
+    mdd_peak_date: date
+    mdd_trough_date: date
+    calmar: float
+    sharpe: float
+    win_rate_monthly: float | None
+    pass_8pct_redline: bool
+
+
+@dataclass
+class BacktestResult:
+    """完整回测结果."""
+
+    dates: list[date]
+    nav: np.ndarray
+    drawdown: np.ndarray
+    weights: dict[str, np.ndarray]
+    trend_mults: dict[str, np.ndarray]
+    cb_active: np.ndarray
+    cb_mult: np.ndarray
+    ex_ante_vol: np.ndarray
+    port_vol_20d: np.ndarray
+    trades: list[TradeEvent]
+    cb_events: list[CircuitBreakerEvent]
+    total_service_fee_rmb: float
+    total_penalty_fee_rmb: float
+    penalty_redemption_count: int
+    locked_sell_blocks: int
+    annual_turnover_one_way: float
+    annual_fee_drag_pct: float
+    avg_weights: dict[str, float]
+    full_metrics: WindowMetrics
+    window_metrics: list[WindowMetrics]
+
+
+# ================================================================
+# Stage 1: 数据加载与无缝收益率拼接
+# ================================================================
+
+
+def splice_price_series(
+    calendar: list[date],
+    segment_frames: list[tuple[ProxySegment, dict[date, float]]],
+) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """按交易日历无缝拼接多个历史代理段.
+
+    原则:
+      - 切换日 d_switch 当天仍沿用旧代理收益 (避免跳空与未来函数),
+        自 d_switch 之后起切换为新代理的日收益率连乘.
+      - 若某交易日当前生效代理无报价 (如 ETF 份额折算停牌日), 价格向前填充用于估值,
+        同时标记 tradable=False 禁止当日成交.
+    """
+    n = len(calendar)
+    prices = np.full(n, np.nan, dtype=np.float64)
+    tradable = np.zeros(n, dtype=bool)
+    active_syms: list[str] = []
+
+    # 按切换日期升序排列 (None 在最前)
+    ordered = sorted(
+        segment_frames,
+        key=lambda item: date.min if item[0].start_date is None else item[0].start_date,
+    )
+
+    prev_active_idx = -1
+    prev_raw_for_seg: dict[int, float] = {}
+    nav_val = 1.0
+    initialized = False
+
+    for t, d in enumerate(calendar):
+        # 选择当前已生效的最新代理段 (要求该段已到 start_date 且至迟在当日已有首个报价)
+        chosen = -1
+        for idx, (seg, price_map) in enumerate(ordered):
+            if seg.start_date is not None and d < seg.start_date:
+                continue
+            if idx in prev_raw_for_seg or d in price_map:
+                chosen = idx
+
+        if chosen < 0:
+            active_syms.append("")
+            continue
+
+        seg, price_map = ordered[chosen]
+        active_syms.append(seg.symbol)
+        raw_today = price_map.get(d)
+
+        if raw_today is not None and raw_today > 0:
+            tradable[t] = True
+            if not initialized:
+                nav_val = 1.0
+                initialized = True
+            elif chosen == prev_active_idx and chosen in prev_raw_for_seg:
+                nav_val *= raw_today / prev_raw_for_seg[chosen]
+            elif prev_active_idx >= 0:
+                # 刚切换到新代理的第一天: 当天收益用旧代理补齐 (若旧代理当日有价),
+                # 否则平滑接续; 同时把新代理当日收盘设为明日基准
+                old_map = ordered[prev_active_idx][1]
+                old_today = old_map.get(d)
+                old_prev = prev_raw_for_seg.get(prev_active_idx)
+                if old_today is not None and old_prev is not None and old_prev > 0:
+                    nav_val *= old_today / old_prev
+            prev_raw_for_seg[chosen] = raw_today
+            prev_active_idx = chosen
+            prices[t] = nav_val
+        else:
+            # 当日停牌/缺失: 估值沿用上一净值, 禁止成交
+            if initialized:
+                prices[t] = nav_val
+            # 若仍处于同一段, prev_active_idx 保持不变
+
+        # 顺便更新旧段的最新价以便切换日使用
+        for idx, (_s, pmap) in enumerate(ordered):
+            val = pmap.get(d)
+            if val is not None and val > 0:
+                prev_raw_for_seg[idx] = val
+
+    return prices, tradable, active_syms
+
+
+def load_proxy_panel(
+    repo: KlineRepository,
+    assets: tuple[AssetSpec, ...] = DEFAULT_ASSETS,
+    *,
+    fetch_start: date = date(2016, 1, 1),
+    fetch_end: date = date(2026, 12, 31),
+    calendar_symbol: str = "000300.SH",
+    flat_cash_annual_rate: float | None = None,
+) -> PricePanel:
+    """从 KlineRepository 读取已落盘的指数/ETF 前复权数据并构建对齐的价格面板."""
+    cal_df = repo.get_index_daily(calendar_symbol, fetch_start, fetch_end, columns=["symbol", "date", "close"])
+    if cal_df.is_empty():
+        raise ValueError(f"基准交易日历 {calendar_symbol} 在 [{fetch_start}, {fetch_end}] 无数据")
+
+    calendar = sorted(cal_df["date"].to_list())
+    n = len(calendar)
+    m = len(assets)
+    price_mat = np.full((n, m), np.nan, dtype=np.float64)
+    tradable_mat = np.zeros((n, m), dtype=bool)
+    source_map: dict[str, list[str]] = {}
+
+    for col_idx, spec in enumerate(assets):
+        if spec.category == "cash" and flat_cash_annual_rate is not None:
+            # 固定年化复利短债近似 (按实际自然日计息)
+            vals = np.ones(n, dtype=np.float64)
+            for t in range(1, n):
+                dt_days = (calendar[t] - calendar[t - 1]).days
+                vals[t] = vals[t - 1] * ((1.0 + flat_cash_annual_rate) ** (dt_days / 365.0))
+            price_mat[:, col_idx] = vals
+            tradable_mat[:, col_idx] = True
+            source_map[spec.key] = [f"FLAT_{flat_cash_annual_rate * 100:.2f}%"] * n
+            continue
+
+        seg_frames: list[tuple[ProxySegment, dict[date, float]]] = []
+        for seg in spec.segments:
+            df = repo.get_daily_asset(
+                seg.asset_type,
+                seg.symbol,
+                fetch_start,
+                fetch_end,
+                columns=["symbol", "date", "close"],
+            )
+            if df.is_empty():
+                raise ValueError(f"代理资产 {spec.key} 所需标的 {seg.symbol} ({seg.asset_type}) 缺失数据")
+            pmap = {
+                row_d: float(row_c)
+                for row_d, row_c in df.select(["date", "close"]).iter_rows()
+                if row_c is not None and float(row_c) > 0
+            }
+            seg_frames.append((seg, pmap))
+
+        p_col, tr_col, syms = splice_price_series(calendar, seg_frames)
+        price_mat[:, col_idx] = p_col
+        tradable_mat[:, col_idx] = tr_col
+        source_map[spec.key] = syms
+
+    return PricePanel(
+        dates=calendar,
+        asset_keys=[a.key for a in assets],
+        prices=price_mat,
+        tradable=tradable_mat,
+        source_symbol=source_map,
+    )
+
+
+# ================================================================
+# Stage 2: 因果信号计算 (严禁未来函数)
+# ================================================================
+
+
+def _allocate_capped_inverse_vol(
+    inv_vols: dict[str, float],
+    caps: dict[str, float],
+    total_budget: float,
+) -> dict[str, float]:
+    """按倒波动率比例分配总预算, 严格执行单桶上限截断并把溢余分配给未触顶桶."""
+    if not inv_vols or total_budget <= 0:
+        return {k: 0.0 for k in inv_vols}
+
+    weights = {k: 0.0 for k in inv_vols}
+    remaining_keys = [k for k, v in inv_vols.items() if v > 0 and caps.get(k, 1.0) > 0]
+    remaining_budget = total_budget
+
+    while remaining_keys and remaining_budget > 1e-12:
+        total_iv = sum(inv_vols[k] for k in remaining_keys)
+        if total_iv <= 0:
+            break
+        capped_this_round: list[str] = []
+        for k in remaining_keys:
+            proposed = remaining_budget * (inv_vols[k] / total_iv)
+            cap_left = caps.get(k, 1.0) - weights[k]
+            if proposed >= cap_left - 1e-12:
+                weights[k] += cap_left
+                remaining_budget -= cap_left
+                capped_this_round.append(k)
+        if not capped_this_round:
+            for k in remaining_keys:
+                weights[k] += remaining_budget * (inv_vols[k] / total_iv)
+            remaining_budget = 0.0
+            break
+        remaining_keys = [k for k in remaining_keys if k not in capped_this_round]
+
+    return weights
+
+
+def compute_layer1_target_weights(
+    returns_window: np.ndarray,
+    assets: tuple[AssetSpec, ...],
+    cfg: StrategyConfig,
+) -> tuple[dict[str, float], float]:
+    """第一层: 事前 60 日波动率倒数配比 + 桶/单资产上限 + 组合目标波动率缩放.
+
+    仅接收过去 vol_window 个交易日的收益率矩阵 (shape: W x M), 严格因果.
+    返回 (各资产基础目标权重 dict, 缩放前组合事前年化波动率).
+    """
+    key_to_idx = {a.key: i for i, a in enumerate(assets)}
+
+    # 各资产 60 日年化波动率 (sample std, ddof=1)
+    vols = np.std(returns_window, axis=0, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)
+    vols = np.where(np.isfinite(vols) & (vols > 0), vols, 0.20)
+
+    # 1) 风险资产按 sleeve 分组, 桶内倒波动率分配, 再求桶整体 60 日实现波动率
+    risk_sleeves: dict[str, list[AssetSpec]] = {}
+    for a in assets:
+        if a.category == "risk":
+            risk_sleeves.setdefault(a.sleeve, []).append(a)
+
+    intra_weights: dict[str, dict[str, float]] = {}
+    sleeve_inv_vols: dict[str, float] = {}
+    for sleeve, members in risk_sleeves.items():
+        iv = {a.key: 1.0 / max(float(vols[key_to_idx[a.key]]), cfg.vol_floor) for a in members}
+        s_iv = sum(iv.values())
+        uw = {k: v / s_iv for k, v in iv.items()}
+        intra_weights[sleeve] = uw
+
+        # 用桶内加权日收益率计算该风险桶的真实 60 日波动率 (自然包含桶内相关性)
+        sleeve_ret = np.zeros(returns_window.shape[0], dtype=np.float64)
+        for k, w in uw.items():
+            sleeve_ret += w * returns_window[:, key_to_idx[k]]
+        s_vol = float(np.std(sleeve_ret, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
+        sleeve_inv_vols[sleeve] = 1.0 / max(s_vol if math.isfinite(s_vol) else 0.20, cfg.vol_floor)
+
+    # 2) 跨风险桶按倒波动率分配总风险预算, 执行桶上限 (A股<=25%, QDII<=25%, 黄金<=20%)
+    sleeve_caps = {s: cfg.sleeve_caps.get(s, cfg.max_single_asset_weight) for s in risk_sleeves}
+    sleeve_budgets = _allocate_capped_inverse_vol(sleeve_inv_vols, sleeve_caps, cfg.total_risk_cap)
+
+    base_weights: dict[str, float] = {a.key: 0.0 for a in assets}
+    for sleeve, members in risk_sleeves.items():
+        budget = sleeve_budgets.get(sleeve, 0.0)
+        uw = intra_weights[sleeve]
+        # 桶内再次截断单资产 <= max_single_asset_weight
+        member_caps = {a.key: cfg.max_single_asset_weight for a in members}
+        allocated = _allocate_capped_inverse_vol(uw, member_caps, budget)
+        for k, w in allocated.items():
+            base_weights[k] = w
+
+    # 3) 中长利率债压舱石: 桶内按倒波动率加权 (防止 30Y 国债高波绑架防御端)
+    bond_assets = [a for a in assets if a.category == "bond"]
+    if bond_assets and cfg.bond_base_weight > 0:
+        bond_iv = {
+            a.key: 1.0 / max(float(vols[key_to_idx[a.key]]), cfg.bond_vol_floor)
+            for a in bond_assets
+        }
+        bond_caps = {a.key: cfg.max_single_asset_weight for a in bond_assets}
+        bond_alloc = _allocate_capped_inverse_vol(bond_iv, bond_caps, cfg.bond_base_weight)
+        for k, w in bond_alloc.items():
+            base_weights[k] = w
+
+    # 4) 组合事前年化波动率估算 & 目标波动率锁波 (6%-8%, 锚定 target_vol)
+    w_vec = np.array([base_weights[a.key] for a in assets], dtype=np.float64)
+    # 现金/短债不计入事前风险缩放前权重, 先算风险+中长债组合的事前波动率
+    cov = np.atleast_2d(np.cov(returns_window, rowvar=False, ddof=1)) * TRADING_DAYS_PER_YEAR
+    cov = np.where(np.isfinite(cov), cov, 0.0)
+    var_pre = float(w_vec @ cov @ w_vec)
+    ex_ante_vol = math.sqrt(max(var_pre, 0.0))
+
+    if cfg.enable_vol_target and ex_ante_vol > cfg.target_vol and ex_ante_vol > 1e-8:
+        # 仅缩放风险资产, 保留中长债防御底仓; 用二次方程精确求解缩放系数 alpha in [0, 1]
+        w_risk = np.array(
+            [base_weights[a.key] if a.category == "risk" else 0.0 for a in assets],
+            dtype=np.float64,
+        )
+        w_bond = np.array(
+            [base_weights[a.key] if a.category == "bond" else 0.0 for a in assets],
+            dtype=np.float64,
+        )
+        a_coef = float(w_risk @ cov @ w_risk)
+        b_coef = 2.0 * float(w_risk @ cov @ w_bond)
+        c_coef = float(w_bond @ cov @ w_bond) - cfg.target_vol ** 2
+        if a_coef > 1e-12:
+            disc = b_coef ** 2 - 4.0 * a_coef * c_coef
+            if disc <= 0:
+                alpha = 0.0
+            else:
+                alpha = (-b_coef + math.sqrt(disc)) / (2.0 * a_coef)
+                alpha = max(0.0, min(1.0, alpha))
+        else:
+            alpha = min(1.0, cfg.target_vol / ex_ante_vol)
+        for a in assets:
+            if a.category == "risk":
+                base_weights[a.key] *= alpha
+
+    # 短债/现金承接余量
+    cash_keys = [a.key for a in assets if a.category == "cash"]
+    if cash_keys:
+        used = sum(v for k, v in base_weights.items() if k not in cash_keys)
+        base_weights[cash_keys[0]] = max(0.0, 1.0 - used)
+
+    return base_weights, ex_ante_vol
+
+
+def compute_trend_multipliers(
+    panel: PricePanel,
+    assets: tuple[AssetSpec, ...],
+    cfg: StrategyConfig,
+) -> np.ndarray:
+    """第二层: 预计算每日因果趋势滤网系数矩阵 (T x M).
+
+    - 境内风险资产: 现价 > MA60 且 > MA120 -> 1.0; 仅站稳一条 -> 0.5; 双线下方 -> 0.0
+    - QDII 风险资产: 以 MA120 为主开关 + +/-2% 滞回缓冲带 (>1.02*MA120 -> 1.0, <0.98*MA120 -> 0.0)
+    - 非风险资产 (债基/短债): 恒定 1.0
+    """
+    n, m = panel.prices.shape
+    mults = np.ones((n, m), dtype=np.float64)
+    if not cfg.enable_trend_filter:
+        return mults
+
+    for col_idx, spec in enumerate(assets):
+        if spec.category != "risk":
+            continue
+        p = panel.prices[:, col_idx]
+        # 严格因果滚动均值 (t 日仅含 [t-win+1 .. t])
+        csum = np.concatenate([[0.0], np.cumsum(np.nan_to_num(p, nan=0.0))])
+        ma_fast = np.full(n, np.nan, dtype=np.float64)
+        ma_slow = np.full(n, np.nan, dtype=np.float64)
+        if n >= cfg.ma_fast:
+            ma_fast[cfg.ma_fast - 1 :] = (csum[cfg.ma_fast :] - csum[: n - cfg.ma_fast + 1]) / cfg.ma_fast
+        if n >= cfg.ma_slow:
+            ma_slow[cfg.ma_slow - 1 :] = (csum[cfg.ma_slow :] - csum[: n - cfg.ma_slow + 1]) / cfg.ma_slow
+
+        if spec.is_qdii:
+            state = 1.0
+            initialized = False
+            for t in range(n):
+                if np.isnan(ma_slow[t]) or np.isnan(p[t]):
+                    mults[t, col_idx] = 0.0
+                    continue
+                if not initialized:
+                    state = 1.0 if p[t] > ma_slow[t] else 0.0
+                    initialized = True
+                else:
+                    if p[t] > ma_slow[t] * (1.0 + cfg.qdii_ma_buffer):
+                        state = 1.0
+                    elif p[t] < ma_slow[t] * (1.0 - cfg.qdii_ma_buffer):
+                        state = 0.0
+                mults[t, col_idx] = state
+        else:
+            for t in range(n):
+                if np.isnan(ma_fast[t]) or np.isnan(ma_slow[t]) or np.isnan(p[t]):
+                    mults[t, col_idx] = 0.0
+                    continue
+                above_f = p[t] > ma_fast[t]
+                above_s = p[t] > ma_slow[t]
+                if above_f and above_s:
+                    mults[t, col_idx] = 1.0
+                elif above_f or above_s:
+                    mults[t, col_idx] = 0.5
+                else:
+                    mults[t, col_idx] = 0.0
+
+    return mults
+
+
+# ================================================================
+# Stage 3: 场外真实摩擦成交模拟 + 回撤熔断状态机
+# ================================================================
+
+
+def _total_shares(lots: list[Lot]) -> float:
+    return sum(lot.shares for lot in lots)
+
+
+def _unlocked_shares(lots: list[Lot], exec_date: date, min_hold_days: int) -> float:
+    if min_hold_days <= 0:
+        return _total_shares(lots)
+    return sum(
+        lot.shares for lot in lots if (exec_date - lot.confirm_date).days >= min_hold_days
+    )
+
+
+def _sell_fifo(
+    lots: list[Lot],
+    shares_to_sell: float,
+    exec_date: date,
+    min_hold_days: int,
+    *,
+    allow_penalty: bool,
+    penalty_rate: float,
+) -> tuple[float, float, float]:
+    """按 FIFO 扣减批次份额. 返回 (实际卖出份额, 惩罚赎回费率加权份额, 因锁定期被拦截份额)."""
+    if shares_to_sell <= 1e-12 or not lots:
+        return 0.0, 0.0, 0.0
+
+    sold = 0.0
+    penalty_shares = 0.0
+    locked_avail = 0.0
+    remaining = shares_to_sell
+    new_lots: list[Lot] = []
+
+    for lot in lots:
+        if remaining <= 1e-12:
+            new_lots.append(lot)
+            continue
+        held_days = (exec_date - lot.confirm_date).days
+        is_locked = min_hold_days > 0 and held_days < min_hold_days
+        if is_locked and not allow_penalty:
+            locked_avail += lot.shares
+            new_lots.append(lot)
+            continue
+        take = min(lot.shares, remaining)
+        sold += take
+        if is_locked:
+            penalty_shares += take * penalty_rate
+        remaining -= take
+        left = lot.shares - take
+        if left > 1e-12:
+            new_lots.append(Lot(shares=left, confirm_date=lot.confirm_date))
+
+    lots[:] = new_lots
+    blocked_by_lock = min(max(0.0, remaining), locked_avail)
+    return sold, penalty_shares, blocked_by_lock
+
+
+def compute_window_metrics(
+    name: str,
+    dates: list[date],
+    nav: np.ndarray,
+    start: date,
+    end: date,
+    rf_annual: float = 0.02,
+) -> WindowMetrics:
+    """计算指定时间窗口的年化收益、最大回撤、Calmar 与红线通过状态."""
+    indices = [i for i, d in enumerate(dates) if start <= d <= end]
+    if len(indices) < 2:
+        raise ValueError(f"窗口 {name} [{start}, {end}] 有效交易日不足 2 天")
+
+    i0, i1 = indices[0], indices[-1]
+    sub_dates = dates[i0 : i1 + 1]
+    sub_nav = nav[i0 : i1 + 1]
+
+    # 若窗口起点在全周期中间, 收益从窗口前一日收盘 (若有) 或窗口首日计起
+    base_nav = nav[i0 - 1] if i0 > 0 else sub_nav[0]
+    curve = np.concatenate([[base_nav], sub_nav]) if i0 > 0 else sub_nav
+    curve_dates = [dates[i0 - 1], *sub_dates] if i0 > 0 else sub_dates
+
+    total_ret = float(curve[-1] / curve[0] - 1.0)
+    cal_days = max((sub_dates[-1] - sub_dates[0]).days, 1)
+    years = cal_days / 365.25
+    cagr = (curve[-1] / curve[0]) ** (1.0 / years) - 1.0 if years > 0 and curve[-1] > 0 else 0.0
+
+    daily_rets = np.diff(curve) / curve[:-1]
+    ann_vol = float(np.std(daily_rets, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)) if len(daily_rets) > 1 else 0.0
+
+    running_max = np.maximum.accumulate(curve)
+    dds = curve / running_max - 1.0
+    trough_pos = int(np.argmin(dds))
+    mdd = float(dds[trough_pos])
+    peak_pos = int(np.argmax(curve[: trough_pos + 1]))
+
+    calmar = cagr / abs(mdd) if abs(mdd) > 1e-9 else float("inf")
+    sharpe = (cagr - rf_annual) / ann_vol if ann_vol > 1e-9 else 0.0
+
+    # 月度胜率 (跨度 >= 60 交易日时统计)
+    win_rate_monthly: float | None = None
+    if len(sub_dates) >= 60:
+        ym_last: dict[tuple[int, int], float] = {}
+        for d, v in zip(curve_dates, curve, strict=True):
+            ym_last[(d.year, d.month)] = float(v)
+        m_vals = [ym_last[k] for k in sorted(ym_last)]
+        if len(m_vals) >= 3:
+            m_rets = [m_vals[i] / m_vals[i - 1] - 1.0 for i in range(1, len(m_vals))]
+            win_rate_monthly = sum(1 for r in m_rets if r > 0) / len(m_rets)
+
+    return WindowMetrics(
+        name=name,
+        start_date=sub_dates[0],
+        end_date=sub_dates[-1],
+        trading_days=len(sub_dates),
+        total_return=total_ret,
+        cagr=cagr,
+        annual_vol=ann_vol,
+        max_drawdown=mdd,
+        mdd_peak_date=curve_dates[peak_pos],
+        mdd_trough_date=curve_dates[trough_pos],
+        calmar=calmar,
+        sharpe=sharpe,
+        win_rate_monthly=win_rate_monthly,
+        pass_8pct_redline=mdd >= -0.08,
+    )
+
+
+DEFAULT_STRESS_WINDOWS: tuple[tuple[str, date, date], ...] = (
+    ("2018 A股单边熊市", date(2018, 1, 1), date(2018, 12, 31)),
+    ("2020-02~04 全球流动性冲击", date(2020, 2, 1), date(2020, 4, 30)),
+    ("2022 全球股债双杀", date(2022, 1, 1), date(2022, 12, 31)),
+    ("2024-01~02 小微盘踩踏", date(2024, 1, 1), date(2024, 2, 29)),
+)
+
+
+def run_backtest(
+    panel: PricePanel,
+    assets: tuple[AssetSpec, ...] = DEFAULT_ASSETS,
+    cfg: StrategyConfig | None = None,
+    *,
+    backtest_start: date = date(2017, 1, 1),
+    backtest_end: date | None = None,
+    stress_windows: tuple[tuple[str, date, date], ...] = DEFAULT_STRESS_WINDOWS,
+) -> BacktestResult:
+    """运行全周期含真实场外摩擦的三层风控回测."""
+    cfg = cfg or StrategyConfig()
+    key_to_idx = {a.key: i for i, a in enumerate(assets)}
+    spec_by_key = {a.key: a for a in assets}
+    cash_key = next(a.key for a in assets if a.category == "cash")
+
+    dates = panel.dates
+    prices = panel.prices
+    tradable = panel.tradable
+    n_total, _m = prices.shape
+
+    # 定位回测起止索引 (要求起点之前已有足够预热窗口)
+    start_idx = next((i for i, d in enumerate(dates) if d >= backtest_start), None)
+    if start_idx is None:
+        raise ValueError(f"价格面板中找不到 >= {backtest_start} 的交易日")
+    min_warmup = max(cfg.vol_window + 1, cfg.ma_slow)
+    if start_idx < min_warmup:
+        raise ValueError(
+            f"预热交易日不足: start_idx={start_idx} < 所需 {min_warmup} (请从更早日期拉取数据)"
+        )
+    end_idx = (
+        max(i for i, d in enumerate(dates) if d <= backtest_end)
+        if backtest_end is not None
+        else n_total - 1
+    )
+
+    # 预计算所有资产日收益率矩阵 (仅用于提取 [t-vol_window+1 .. t] 的历史窗口)
+    daily_rets_all = np.zeros_like(prices)
+    daily_rets_all[1:] = prices[1:] / prices[:-1] - 1.0
+    daily_rets_all = np.where(np.isfinite(daily_rets_all), daily_rets_all, 0.0)
+
+    # 预计算严格因果的趋势系数矩阵
+    trend_matrix = compute_trend_multipliers(panel, assets, cfg)
+
+    # ---- 组合运行时状态 ----
+    lots: dict[str, list[Lot]] = {a.key: [] for a in assets}
+    # 起始资金全部停泊在短债/货币中转池, 首日盘后按信号下单 (次日 T+1/T+2 建仓)
+    init_cash_price = float(prices[start_idx, key_to_idx[cash_key]])
+    lots[cash_key].append(Lot(shares=cfg.initial_capital / init_cash_price, confirm_date=dates[start_idx]))
+    free_cash = 0.0
+    pending_orders: list[PendingOrder] = []
+
+    # 记录每只资产上次下单时的趋势档位 (用于判断"档位变化")
+    last_tier: dict[str, float] = {a.key: -1.0 for a in assets if a.category == "risk"}
+
+    # 第三层熔断状态
+    cb_active = False
+    cb_stage = 0  # 0 = 减半, 1..len(cb_recover_steps) = 分批恢复
+    cb_mult = 1.0
+    last_cb_change_idx = -999
+    true_peak_nav = cfg.initial_capital
+    cb_ref_peak = cfg.initial_capital
+    cb_trough_nav = cfg.initial_capital
+    cb_recovery_peak = cfg.initial_capital
+
+    # 输出数组
+    n_bt = end_idx - start_idx + 1
+    out_dates = dates[start_idx : end_idx + 1]
+    out_nav = np.zeros(n_bt, dtype=np.float64)
+    out_dd = np.zeros(n_bt, dtype=np.float64)
+    out_weights = {a.key: np.zeros(n_bt, dtype=np.float64) for a in assets}
+    out_trends = {a.key: np.zeros(n_bt, dtype=np.float64) for a in assets}
+    out_cb_active = np.zeros(n_bt, dtype=bool)
+    out_cb_mult = np.ones(n_bt, dtype=np.float64)
+    out_ex_ante_vol = np.full(n_bt, np.nan, dtype=np.float64)
+    out_port_vol_20d = np.full(n_bt, np.nan, dtype=np.float64)
+
+    trades: list[TradeEvent] = []
+    cb_events: list[CircuitBreakerEvent] = []
+    total_service_fee_rmb = 0.0
+    total_penalty_fee_rmb = 0.0
+    penalty_redemption_count = 0
+    locked_sell_blocks = 0
+    total_turnover_buy = 0.0
+    total_turnover_sell = 0.0
+    port_daily_rets: list[float] = []
+
+    def _portfolio_nav(t_idx: int) -> float:
+        reserved = sum(o.cash_amount for o in pending_orders if o.side == "BUY" and o.funded)
+        holdings = sum(
+            _total_shares(lots[a.key]) * float(prices[t_idx, key_to_idx[a.key]])
+            for a in assets
+        )
+        return free_cash + reserved + holdings
+
+    def _fund_from_short_bond(amount: float, t_idx: int) -> float:
+        """从自由现金或短债中转池划出资金 (按当日收盘净值)."""
+        nonlocal free_cash
+        if amount <= 1e-8:
+            return 0.0
+        taken = min(free_cash, amount)
+        free_cash -= taken
+        need = amount - taken
+        if need <= 1e-8:
+            return taken
+        sb_price = float(prices[t_idx, key_to_idx[cash_key]])
+        if sb_price <= 0 or not tradable[t_idx, key_to_idx[cash_key]]:
+            return taken
+        sb_shares_avail = _total_shares(lots[cash_key])
+        req_shares = min(need / sb_price, sb_shares_avail)
+        if req_shares <= 1e-12:
+            return taken
+        sold, _, _ = _sell_fifo(
+            lots[cash_key], req_shares, dates[t_idx], 0, allow_penalty=True, penalty_rate=0.0
+        )
+        taken += sold * sb_price
+        return taken
+
+    for step, t in enumerate(range(start_idx, end_idx + 1)):
+        today = dates[t]
+
+        # ---- 1. 按自然日计提 C 类销售服务费 ----
+        if step > 0:
+            cal_days = (today - dates[t - 1]).days
+            if cal_days > 0:
+                for a in assets:
+                    if a.annual_service_fee <= 0 or not lots[a.key]:
+                        continue
+                    fee_frac = a.annual_service_fee * (cal_days / 365.0)
+                    p_now = float(prices[t, key_to_idx[a.key]])
+                    for lot in lots[a.key]:
+                        fee_shares = lot.shares * fee_frac
+                        lot.shares -= fee_shares
+                        total_service_fee_rmb += fee_shares * p_now
+
+        # ---- 2. 执行到期挂单 (先卖后买, 模拟同日超级转换 + QDII T+2 延迟) ----
+        # 2a) 先执行到期 SELL
+        still_pending: list[PendingOrder] = []
+        for order in pending_orders:
+            if order.side != "SELL":
+                still_pending.append(order)
+                continue
+            c_idx = key_to_idx[order.asset_key]
+            if t < order.exec_idx or not tradable[t, c_idx]:
+                still_pending.append(order)
+                continue
+            spec = spec_by_key[order.asset_key]
+            exec_price = float(prices[t, c_idx])
+            sold_sh, pen_sh, blocked_sh = _sell_fifo(
+                lots[order.asset_key],
+                order.shares,
+                today,
+                spec.min_hold_calendar_days,
+                allow_penalty=order.allow_penalty,
+                penalty_rate=cfg.penalty_redemption_fee,
+            )
+            if blocked_sh > 1e-8:
+                locked_sell_blocks += 1
+            if sold_sh > 1e-12:
+                gross = sold_sh * exec_price
+                pen_rmb = pen_sh * exec_price
+                if pen_rmb > 1e-8:
+                    total_penalty_fee_rmb += pen_rmb
+                    penalty_redemption_count += 1
+                free_cash += gross - pen_rmb
+                total_turnover_sell += gross
+                trades.append(
+                    TradeEvent(
+                        signal_date=dates[order.signal_idx],
+                        exec_date=today,
+                        asset_key=order.asset_key,
+                        side="SELL",
+                        amount=gross,
+                        shares=sold_sh,
+                        price=exec_price,
+                        penalty_fee=pen_rmb,
+                        reason=order.reason,
+                    )
+                )
+
+        # 2b) 为今日需要划款的 BUY 挂单从短债池预留资金 (QDII 在 t+1 扣款, 经历 1 天在途后于 t+2 成交)
+        for order in still_pending:
+            if order.side == "BUY" and not order.funded and t >= order.funded_at_idx:
+                got = _fund_from_short_bond(order.cash_amount, t)
+                order.cash_amount = got
+                order.funded = True
+
+        # 2c) 执行今日到期的 BUY 挂单
+        next_pending: list[PendingOrder] = []
+        for order in still_pending:
+            if order.side != "BUY":
+                next_pending.append(order)
+                continue
+            c_idx = key_to_idx[order.asset_key]
+            if t < order.exec_idx or not tradable[t, c_idx]:
+                next_pending.append(order)
+                continue
+            if not order.funded:
+                got = _fund_from_short_bond(order.cash_amount, t)
+                order.cash_amount = got
+                order.funded = True
+            exec_price = float(prices[t, c_idx])
+            if order.cash_amount > 1e-8 and exec_price > 0:
+                buy_sh = order.cash_amount / exec_price
+                lots[order.asset_key].append(Lot(shares=buy_sh, confirm_date=today))
+                total_turnover_buy += order.cash_amount
+                trades.append(
+                    TradeEvent(
+                        signal_date=dates[order.signal_idx],
+                        exec_date=today,
+                        asset_key=order.asset_key,
+                        side="BUY",
+                        amount=order.cash_amount,
+                        shares=buy_sh,
+                        price=exec_price,
+                        penalty_fee=0.0,
+                        reason=order.reason,
+                    )
+                )
+        pending_orders = next_pending
+
+        # 2d) 将剩余自由现金扫入短债/货币中转池
+        sb_idx = key_to_idx[cash_key]
+        if free_cash > 1e-8 and tradable[t, sb_idx]:
+            sb_price = float(prices[t, sb_idx])
+            lots[cash_key].append(Lot(shares=free_cash / sb_price, confirm_date=today))
+            free_cash = 0.0
+
+        # ---- 3. 收盘市值与回撤统计 ----
+        nav_now = _portfolio_nav(t)
+        if step > 0 and out_nav[step - 1] > 0:
+            port_daily_rets.append(nav_now / out_nav[step - 1] - 1.0)
+        true_peak_nav = max(true_peak_nav, nav_now)
+        cb_ref_peak = max(cb_ref_peak, nav_now)
+
+        true_dd = nav_now / true_peak_nav - 1.0
+        cb_dd = nav_now / cb_ref_peak - 1.0
+
+        port_vol_20d: float | None = None
+        if len(port_daily_rets) >= cfg.cb_recover_vol_window:
+            window_r = np.array(port_daily_rets[-cfg.cb_recover_vol_window :], dtype=np.float64)
+            port_vol_20d = float(np.std(window_r, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
+
+        out_nav[step] = nav_now
+        out_dd[step] = true_dd
+        for a in assets:
+            val = _total_shares(lots[a.key]) * float(prices[t, key_to_idx[a.key]])
+            out_weights[a.key][step] = val / nav_now if nav_now > 0 else 0.0
+            out_trends[a.key][step] = float(trend_matrix[t, key_to_idx[a.key]])
+        out_cb_active[step] = cb_active
+        out_cb_mult[step] = cb_mult
+        if port_vol_20d is not None:
+            out_port_vol_20d[step] = port_vol_20d
+
+        # 最后一天不发盘后新单 (次日已超出回测区间)
+        if t >= end_idx:
+            break
+
+        # ---- 4. 盘后信号评估 (仅用 <= t 数据, 次日/T+2 成交) ----
+        is_weekly_review = (step == 0) or (step % cfg.rebalance_every_n_days == 0)
+
+        # 4a) 检查第三层 -6% 总回撤熔断 (每日检查)
+        cb_changed_today = False
+        cb_just_triggered = False
+        if cfg.enable_circuit_breaker:
+            if cb_active:
+                cb_trough_nav = min(cb_trough_nav, nav_now)
+                if cb_stage > 0:
+                    cb_recovery_peak = max(cb_recovery_peak, nav_now)
+
+            if not cb_active and cb_dd <= cfg.cb_drawdown_trigger:
+                cb_active = True
+                cb_stage = 0
+                cb_mult = cfg.cb_cut_multiplier
+                cb_trough_nav = nav_now
+                cb_recovery_peak = nav_now
+                last_cb_change_idx = t
+                cb_changed_today = True
+                cb_just_triggered = True
+                cb_events.append(
+                    CircuitBreakerEvent(
+                        date=today,
+                        action="TRIGGER",
+                        nav=nav_now,
+                        drawdown=true_dd,
+                        port_vol_20d=port_vol_20d,
+                        cb_mult=cb_mult,
+                    )
+                )
+            elif (
+                cb_active
+                and cb_stage > 0
+                and (
+                    (nav_now / cb_recovery_peak - 1.0 <= cfg.cb_drawdown_trigger)
+                    or (nav_now < cb_trough_nav * 0.995)
+                )
+            ):
+                # 恢复途中遭遇新一轮 -6% 回撤或击穿前低 -> 重回减半档
+                cb_stage = 0
+                cb_mult = cfg.cb_cut_multiplier
+                cb_trough_nav = min(cb_trough_nav, nav_now)
+                cb_recovery_peak = nav_now
+                last_cb_change_idx = t
+                cb_changed_today = True
+                cb_just_triggered = True
+                cb_events.append(
+                    CircuitBreakerEvent(
+                        date=today,
+                        action="RETRIGGER",
+                        nav=nav_now,
+                        drawdown=true_dd,
+                        port_vol_20d=port_vol_20d,
+                        cb_mult=cb_mult,
+                    )
+                )
+            elif cb_active and is_weekly_review and (t - last_cb_change_idx) >= cfg.cb_step_cooldown_days:
+                # 恢复双条件: (1) 近20日组合波动率回落至目标上限内; (2) 至少一只风险资产站回双均线
+                vol_ok = port_vol_20d is not None and port_vol_20d <= cfg.cb_recover_vol_max
+                trend_ok = any(
+                    trend_matrix[t, key_to_idx[a.key]] >= 1.0
+                    for a in assets
+                    if a.category == "risk"
+                )
+                if vol_ok and trend_ok and cb_stage < len(cfg.cb_recover_steps):
+                    if cb_stage == 0:
+                        cb_recovery_peak = nav_now
+                    cb_mult = cfg.cb_recover_steps[cb_stage]
+                    cb_stage += 1
+                    last_cb_change_idx = t
+                    cb_changed_today = True
+                    if cb_stage >= len(cfg.cb_recover_steps) and cb_mult >= 1.0 - 1e-9:
+                        cb_active = False
+                        cb_mult = 1.0
+                        cb_ref_peak = nav_now
+                        action = "RECOVERED"
+                    else:
+                        action = "STEP_UP"
+                    cb_events.append(
+                        CircuitBreakerEvent(
+                            date=today,
+                            action=action,
+                            nav=nav_now,
+                            drawdown=true_dd,
+                            port_vol_20d=port_vol_20d,
+                            cb_mult=cb_mult,
+                        )
+                    )
+
+        # 更新今日盘后记录的熔断状态 (反映盘后触发后的目标状态)
+        out_cb_active[step] = cb_active
+        out_cb_mult[step] = cb_mult
+
+        if not (is_weekly_review or cb_changed_today):
+            continue
+
+        # 4b) 计算第一层 + 第二层 + 第三层目标权重
+        ret_win = daily_rets_all[t - cfg.vol_window + 1 : t + 1]
+        base_w, ex_vol = compute_layer1_target_weights(ret_win, assets, cfg)
+        out_ex_ante_vol[step] = ex_vol
+
+        target_w: dict[str, float] = {}
+        for a in assets:
+            if a.category == "risk":
+                t_mult = float(trend_matrix[t, key_to_idx[a.key]])
+                # 恢复途中, 仅对已站回双均线 (t_mult >= 1.0) 的资产放开阶梯恢复系数
+                eff_cb = cb_mult if (not cb_active or t_mult >= 1.0) else cfg.cb_cut_multiplier
+                target_w[a.key] = base_w[a.key] * t_mult * eff_cb
+            elif a.category == "bond":
+                target_w[a.key] = base_w[a.key]
+        used_non_cash = sum(target_w.values())
+        target_w[cash_key] = max(0.0, 1.0 - used_non_cash)
+
+        # 若刚触发熔断, 立即撤销尚未成交的风险资产买入挂单并退回预留资金
+        if cb_just_triggered:
+            kept: list[PendingOrder] = []
+            for o in pending_orders:
+                if o.side == "BUY" and spec_by_key[o.asset_key].category == "risk":
+                    if o.funded:
+                        free_cash += o.cash_amount
+                    continue
+                kept.append(o)
+            pending_orders = kept
+            if free_cash > 1e-8 and tradable[t, sb_idx]:
+                sb_price = float(prices[t, sb_idx])
+                lots[cash_key].append(Lot(shares=free_cash / sb_price, confirm_date=today))
+                free_cash = 0.0
+
+        # 4c) 估算当前有效仓位 (含已有挂单), 避免在途重复下单
+        pending_keys = {o.asset_key for o in pending_orders}
+        curr_val: dict[str, float] = {
+            a.key: _total_shares(lots[a.key]) * float(prices[t, key_to_idx[a.key]])
+            for a in assets
+        }
+
+        sell_requests: list[tuple[AssetSpec, float, str]] = []
+        buy_requests: list[tuple[AssetSpec, float, str]] = []
+
+        for a in assets:
+            if a.category == "cash":
+                continue
+            if a.key in pending_keys:
+                continue
+
+            cur_w = curr_val[a.key] / nav_now if nav_now > 0 else 0.0
+            tgt_w = target_w[a.key]
+            drift = tgt_w - cur_w
+
+            t_mult = float(trend_matrix[t, key_to_idx[a.key]]) if a.category == "risk" else 1.0
+            tier_changed = (
+                a.category == "risk"
+                and last_tier.get(a.key, -1.0) >= 0
+                and abs(t_mult - last_tier[a.key]) > 1e-9
+            )
+            is_initial = step == 0
+            # 熔断减半/恢复强制触发风险资产调仓; 常规例行评估要求偏离 >= 5% 或档位变化
+            should_trade = (
+                is_initial
+                or (cb_changed_today and a.category == "risk")
+                or tier_changed
+                or abs(drift) >= cfg.drift_threshold
+            )
+            if not should_trade:
+                continue
+
+            delta_rmb = drift * nav_now
+            if abs(delta_rmb) < 100.0:  # 过滤极小零头 (<100 元)
+                if a.category == "risk":
+                    last_tier[a.key] = t_mult
+                continue
+
+            reason = (
+                "circuit_breaker"
+                if cb_just_triggered and a.category == "risk"
+                else ("cb_recover" if cb_changed_today and a.category == "risk" else ("tier_change" if tier_changed else ("initial" if is_initial else "drift>=5%")))
+            )
+            if delta_rmb < 0:
+                sell_requests.append((a, -delta_rmb, reason))
+            else:
+                buy_requests.append((a, delta_rmb, reason))
+
+            if a.category == "risk":
+                last_tier[a.key] = t_mult
+
+        # 4d) 生成 SELL 挂单 (严格检查预计成交日是否已过 7 天锁定期)
+        expected_domestic_sell_cash = 0.0
+        for a, sell_rmb, reason in sell_requests:
+            c_idx = key_to_idx[a.key]
+            exec_idx = t + a.settle_delay
+            planned_exec_date = (
+                dates[exec_idx]
+                if exec_idx <= end_idx
+                else today + timedelta(days=a.settle_delay)
+            )
+            p_now = float(prices[t, c_idx])
+            if p_now <= 0:
+                continue
+            want_shares = min(sell_rmb / p_now, _total_shares(lots[a.key]))
+            avail_shares = _unlocked_shares(lots[a.key], planned_exec_date, a.min_hold_calendar_days)
+            if avail_shares < want_shares - 1e-8:
+                locked_sell_blocks += 1
+            order_shares = min(want_shares, avail_shares)
+            if order_shares * p_now < 100.0:
+                continue
+            pending_orders.append(
+                PendingOrder(
+                    asset_key=a.key,
+                    side="SELL",
+                    signal_idx=t,
+                    exec_idx=exec_idx,
+                    shares=order_shares,
+                    reason=reason,
+                    allow_penalty=False,
+                )
+            )
+            if a.settle_delay == 1:
+                expected_domestic_sell_cash += order_shares * p_now
+
+        # 4e) 生成 BUY 挂单 (按短债池可用额度 + 次日境内卖单回款等比约束, 不加杠杆)
+        if buy_requests:
+            sb_avail_rmb = _total_shares(lots[cash_key]) * float(prices[t, sb_idx]) + free_cash
+            pending_unfunded_buys = sum(
+                o.cash_amount for o in pending_orders if o.side == "BUY" and not o.funded
+            )
+            buy_budget = max(0.0, sb_avail_rmb + expected_domestic_sell_cash - pending_unfunded_buys)
+            total_buy_req = sum(val for _, val, _ in buy_requests)
+            scale = min(1.0, buy_budget / total_buy_req) if total_buy_req > 0 else 0.0
+            for a, buy_rmb, reason in buy_requests:
+                amt = buy_rmb * scale
+                if amt < 100.0:
+                    continue
+                exec_idx = t + a.settle_delay
+                funded_idx = t + 1  # 境内 t+1 同步超级转换; QDII t+1 扣款 t+2 确认
+                pending_orders.append(
+                    PendingOrder(
+                        asset_key=a.key,
+                        side="BUY",
+                        signal_idx=t,
+                        exec_idx=exec_idx,
+                        cash_amount=amt,
+                        reason=reason,
+                        funded_at_idx=funded_idx,
+                        funded=False,
+                    )
+                )
+
+    # ---- 5. 汇总绩效与风控指标 ----
+    full_metrics = compute_window_metrics(
+        f"全周期 ({out_dates[0].year}-{out_dates[-1].year})",
+        out_dates,
+        out_nav,
+        out_dates[0],
+        out_dates[-1],
+    )
+    w_metrics = [
+        compute_window_metrics(name, out_dates, out_nav, ws, we)
+        for name, ws, we in stress_windows
+        if ws <= out_dates[-1] and we >= out_dates[0]
+    ]
+
+    cal_years = max((out_dates[-1] - out_dates[0]).days / 365.25, 1e-6)
+    avg_nav = float(np.mean(out_nav))
+    annual_turnover_one_way = (0.5 * (total_turnover_buy + total_turnover_sell) / avg_nav) / cal_years
+    annual_fee_drag_pct = ((total_service_fee_rmb + total_penalty_fee_rmb) / avg_nav) / cal_years
+    avg_weights = {a.key: float(np.mean(out_weights[a.key])) for a in assets}
+
+    return BacktestResult(
+        dates=out_dates,
+        nav=out_nav,
+        drawdown=out_dd,
+        weights=out_weights,
+        trend_mults=out_trends,
+        cb_active=out_cb_active,
+        cb_mult=out_cb_mult,
+        ex_ante_vol=out_ex_ante_vol,
+        port_vol_20d=out_port_vol_20d,
+        trades=trades,
+        cb_events=cb_events,
+        total_service_fee_rmb=total_service_fee_rmb,
+        total_penalty_fee_rmb=total_penalty_fee_rmb,
+        penalty_redemption_count=penalty_redemption_count,
+        locked_sell_blocks=locked_sell_blocks,
+        annual_turnover_one_way=annual_turnover_one_way,
+        annual_fee_drag_pct=annual_fee_drag_pct,
+        avg_weights=avg_weights,
+        full_metrics=full_metrics,
+        window_metrics=w_metrics,
+    )

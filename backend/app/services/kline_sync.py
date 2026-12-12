@@ -209,7 +209,8 @@ def sync_daily_batch(symbols: list[str],
                      start_time: datetime | None = None,
                      end_time: datetime | None = None,
                      on_chunk_done: Callable[[int, int], None] | None = None,
-                     failed_out: list[str] | None = None) -> pl.DataFrame:
+                     failed_out: list[str] | None = None,
+                     adjust: str = "none") -> pl.DataFrame:
     """批量拉取多股日 K。
 
     优先使用 start_time / end_time 区间 + count=10000,确保覆盖完整时间段。
@@ -217,6 +218,7 @@ def sync_daily_batch(symbols: list[str],
 
     failed_out: 可选出参。拉取失败的分块标的会追加进该 list, 供上层判定「部分失败」
                 而非静默当成功(某分块断网 → 这些标的本轮未更新, 保持旧数据)。
+    adjust: 复权方式, 默认 "none" (不复权原始价); 反推前复权因子时可传 "forward"。
     """
     tf = get_client()
     out: list[pl.DataFrame] = []
@@ -228,7 +230,7 @@ def sync_daily_batch(symbols: list[str],
         try:
             if start_time and end_time:
                 raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", adjust="none",
+                    chunk, period="1d", adjust=adjust,
                     start_time=_datetime_to_ms(start_time),
                     end_time=_datetime_to_ms(end_time),
                     count=10000,
@@ -236,7 +238,7 @@ def sync_daily_batch(symbols: list[str],
                 ))
             else:
                 raw = _sdk_call_with_deadline(lambda: tf.klines.batch(
-                    chunk, period="1d", count=count or 250, adjust="none",
+                    chunk, period="1d", count=count or 250, adjust=adjust,
                     as_dataframe=False, show_progress=False))
         except SDKCallTimeoutError as e:
             logger.warning("batch fetch timed out for %d symbols (chunk %d/%d): %s",
@@ -686,6 +688,70 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     ).sort(["symbol", "trade_date"])
     _atomic_write_parquet(merged, out)
     return merged.height - before, changed_symbols
+
+
+def derive_adj_factors_from_forward(
+    raw_none: pl.DataFrame,
+    raw_forward: pl.DataFrame,
+    *,
+    tol: float = 1e-4,
+) -> pl.DataFrame:
+    """从不复权与前复权日 K 的收盘价之比反推除权除息事件表。
+
+    适用场景: TickFlow Free 档无 `ex_factors` 端点权限, 但 `klines.batch(..., adjust="forward")`
+    可用。通过 `ratio(t) = close_fwd(t) / close_raw(t)` 定位阶跃日, 令
+    `ex_factor(t) = ratio(t) / ratio(t-1)`, 产出规范三列 (`symbol, trade_date, ex_factor`),
+    落库时由 `_merge_adj_factor_store` 自动对齐 `ADJ_DETAIL_COLS` (明细列置 null)。
+
+    要求输入覆盖到最新交易日 (前复权锚定最新价, ratio 末尾为 1.0), 否则在
+    `_apply_adj_factor` 重建时区间末尾之后的事件无法被感知。
+    """
+    empty = pl.DataFrame(
+        schema={"symbol": pl.Utf8, "trade_date": pl.Date, "ex_factor": pl.Float64}
+    )
+    if raw_none.is_empty() or raw_forward.is_empty():
+        return empty
+
+    required = {"symbol", "date", "close"}
+    if not required.issubset(raw_none.columns) or not required.issubset(raw_forward.columns):
+        return empty
+
+    left = (
+        raw_none.select(
+            pl.col("symbol").cast(pl.Utf8),
+            pl.col("date").cast(pl.Date, strict=False),
+            pl.col("close").cast(pl.Float64, strict=False).alias("raw_close"),
+        )
+        .drop_nulls()
+        .unique(subset=["symbol", "date"], keep="last")
+    )
+    right = (
+        raw_forward.select(
+            pl.col("symbol").cast(pl.Utf8),
+            pl.col("date").cast(pl.Date, strict=False),
+            pl.col("close").cast(pl.Float64, strict=False).alias("fwd_close"),
+        )
+        .drop_nulls()
+        .unique(subset=["symbol", "date"], keep="last")
+    )
+
+    joined = (
+        left.join(right, on=["symbol", "date"], how="inner")
+        .filter((pl.col("raw_close") > 0) & (pl.col("fwd_close") > 0))
+        .sort(["symbol", "date"])
+        .with_columns((pl.col("fwd_close") / pl.col("raw_close")).alias("_ratio"))
+        .with_columns(pl.col("_ratio").shift(1).over("symbol").alias("_prev_ratio"))
+        .filter(pl.col("_prev_ratio").is_not_null() & (pl.col("_prev_ratio") > 0))
+        .with_columns((pl.col("_ratio") / pl.col("_prev_ratio")).alias("ex_factor"))
+        .filter((pl.col("ex_factor") - 1.0).abs() > tol)
+        .select(
+            pl.col("symbol"),
+            pl.col("date").alias("trade_date"),
+            pl.col("ex_factor"),
+        )
+        .sort(["symbol", "trade_date"])
+    )
+    return joined if not joined.is_empty() else empty
 
 
 def sync_adj_factor(symbols: list[str], repo: KlineRepository,

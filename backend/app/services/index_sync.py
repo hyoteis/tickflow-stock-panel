@@ -408,6 +408,90 @@ def sync_etf_adj_factor(
     )
 
 
+def sync_etf_adj_factor_from_forward(
+    symbols: list[str],
+    repo: KlineRepository,
+    capset: CapabilitySet,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    on_chunk_done: Callable[[int, int], None] | None = None,
+    failed_out: list[str] | None = None,
+) -> tuple[int, list[str]]:
+    """当无 `Cap.ADJ_FACTOR` 权限时, 用不复权与前复权日 K 推导并持久化 ETF 复权因子。
+
+    复用 `kline_sync.sync_daily_batch` (自带 `_sdk_call_with_deadline` 超时保护)
+    与 `kline_sync._merge_adj_factor_store` (统一 `ADJ_DETAIL_COLS` schema、原子替换与
+    `ex_factor` 变化判定), 写入 `adj_factor_etf/all.parquet`, 使 Free 档也能产出准确
+    前复权的 `kline_etf_enriched`。
+    """
+    if not symbols:
+        return 0, []
+    if not capset.has(Cap.KLINE_DAILY_BATCH):
+        kline_sync._log_cap_unavailable("daily", "ETF 前复权因子推导")
+        return 0, []
+
+    limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
+    batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
+    end_dt = end_time or datetime.now()
+    start_dt = start_time or (end_dt - timedelta(days=365))
+
+    chunks = chunked(sorted(set(symbols)), batch_size)
+    derived_parts: list[pl.DataFrame] = []
+    failed_syms: list[str] = []
+    for i, chunk in enumerate(chunks):
+        chunk_failed: list[str] = []
+        sleep_between_batches(i * 2, limit.rpm)
+        raw_none = kline_sync.sync_daily_batch(
+            chunk,
+            batch_size=None,
+            start_time=start_dt,
+            end_time=end_dt,
+            failed_out=chunk_failed,
+            adjust="none",
+        )
+        sleep_between_batches(i * 2 + 1, limit.rpm)
+        raw_fwd = kline_sync.sync_daily_batch(
+            chunk,
+            batch_size=None,
+            start_time=start_dt,
+            end_time=end_dt,
+            failed_out=chunk_failed,
+            adjust="forward",
+        )
+        if chunk_failed:
+            failed_syms.extend(sorted(set(chunk_failed)))
+        derived = kline_sync.derive_adj_factors_from_forward(raw_none, raw_fwd)
+        if not derived.is_empty():
+            derived_parts.append(derived)
+        if on_chunk_done:
+            on_chunk_done(i + 1, len(chunks))
+
+    if failed_syms:
+        uniq_failed = sorted(set(failed_syms))
+        logger.warning(
+            "ETF 前复权因子反推部分失败: %d/%d 标的未获取完整日K (样例: %s)",
+            len(uniq_failed), len(symbols), uniq_failed[:10],
+        )
+        if failed_out is not None:
+            failed_out.extend(uniq_failed)
+
+    if not derived_parts:
+        return 0, []
+
+    new_data = (
+        pl.concat(derived_parts, how="diagonal_relaxed")
+        if len(derived_parts) > 1
+        else derived_parts[0]
+    )
+    out = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
+    added, affected = kline_sync._merge_adj_factor_store(out, new_data)
+    logger.info(
+        "ETF 前复权因子反推入库: +%d new rows, %d changed symbols, %d derived / %d symbols",
+        added, len(affected), new_data.height, len(symbols),
+    )
+    return added, affected
+
+
 def sync_and_persist_etf_daily(
     repo: KlineRepository,
     capset: CapabilitySet,
