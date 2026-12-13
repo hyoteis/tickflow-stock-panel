@@ -6,6 +6,9 @@
   - data/otc-fund-plan/equity-curve.svg      (净值对比 + 水下回撤双联矢量图)
   - data/otc-fund-plan/backtest-metrics.json (结构化指标快照)
   - data/otc-fund-plan/backtest-report.md    (完整 Phase 0 压力测试报告)
+  --mode ramp 时另输出实盘爬坡口径对照:
+  - data/otc-fund-plan/ramp-report.md        (NoQ-Opt 分批进场 vs 一次性进场对照报告)
+  - data/otc-fund-plan/ramp-metrics.json     (爬坡口径结构化指标快照)
 
 用法:
     PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest
@@ -18,7 +21,7 @@ import json
 import sys
 from collections import Counter
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -3943,14 +3946,312 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
     return summary
 
 
+# ================================================================
+# NoQ-Opt 实盘爬坡口径 (分批进场) vs 一次性进场对照
+# ================================================================
+
+# 实盘爬坡计划: 利率债底仓 40% 当日建满; 风险仓 (A+G) 自 25% 起步, 约 3 个自然月
+# (61 个交易日) 线性爬至 50% 稳态上限; 爬坡期内每 20 个交易日 (~1 个月) 按当日线性
+# 目标步进加仓, 期满后与 NoQ-Opt 稳态参数完全一致.
+RAMP_TRADING_DAYS = 61
+RAMP_START_RISK_CAP = 0.25
+
+# 踩雷入场三组: 建仓后立刻遭遇历史深跌窗口的起跑日 (对照一次性进场)
+RAMP_ENTRY_STARTS: tuple[tuple[str, date, str], ...] = (
+    ("2020", date(2020, 1, 2), "建仓 6 周后遭遇 2020-02~04 全球流动性冲击"),
+    ("2022", date(2022, 1, 4), "全程置身 2022 全球股债双杀熊市"),
+    ("2026", date(2026, 1, 5), "建仓 3 周后黄金自 2026-01-29 峰顶开启 -39.8% 深调"),
+)
+
+# 爬坡路径抽样交易日 (初始建仓 T+1 / 第 1/2/3 个月末步进 / 满月后半年 / 满 1 年)
+RAMP_PATH_STEPS: tuple[int, ...] = (1, 21, 41, 62, 125, 250)
+
+
+def _first_year_end(sd: date) -> date:
+    """首年窗口终点 = 入场日 + 1 年 - 1 天 (覆盖入场后前 365 个自然日)."""
+    try:
+        return sd.replace(year=sd.year + 1) - timedelta(days=1)
+    except ValueError:  # 2 月 29 日入场
+        return date(sd.year + 1, 3, 1) - timedelta(days=1)
+
+
+def _entry_first_year_metrics(res: BacktestResult, fy_start: date, fy_end: date) -> dict:
+    """提取入场后首年窗口 (入场日 ~ +365 自然日, 截至数据末端) 的收益与最惨亏损."""
+    w_end = min(fy_end, res.dates[-1])
+    m = compute_window_metrics(
+        f"首年 {fy_start.isoformat()}~{w_end.isoformat()}", res.dates, res.nav, fy_start, w_end
+    )
+    return {
+        "first_year_start": m.start_date.isoformat(),
+        "first_year_end": m.end_date.isoformat(),
+        "first_year_trading_days": m.trading_days,
+        "first_year_return": m.total_return,
+        "first_year_mdd": m.max_drawdown,
+        "first_year_mdd_peak_date": m.mdd_peak_date.isoformat(),
+        "first_year_mdd_trough_date": m.mdd_trough_date.isoformat(),
+    }
+
+
+def _run_summary(res: BacktestResult, fy_start: date, fy_end: date) -> dict:
+    """单次回测的全周期指标 + 首年窗口指标."""
+    m = res.full_metrics
+    return {
+        "start_date": m.start_date.isoformat(),
+        "end_date": m.end_date.isoformat(),
+        "trading_days": m.trading_days,
+        "cagr": m.cagr,
+        "total_return": m.total_return,
+        "max_drawdown": m.max_drawdown,
+        "mdd_peak_date": m.mdd_peak_date.isoformat(),
+        "mdd_trough_date": m.mdd_trough_date.isoformat(),
+        "calmar": m.calmar,
+        "annual_vol": m.annual_vol,
+        "annual_turnover_one_way": res.annual_turnover_one_way,
+        "annual_fee_drag_pct": res.annual_fee_drag_pct,
+        "trade_count": len(res.trades),
+        "penalty_redemption_count": res.penalty_redemption_count,
+        **_entry_first_year_metrics(res, fy_start, fy_end),
+    }
+
+
+def _weight_path_rows(
+    res: BacktestResult,
+    risk_keys: tuple[str, ...],
+    bond_keys: tuple[str, ...],
+    cash_key: str,
+    steps: tuple[int, ...],
+) -> list[dict]:
+    """按抽样交易日提取风险仓 / 利率债 / 短债的实际权重与组合回撤路径."""
+    n = len(res.dates)
+    rows: list[dict] = []
+    for s in steps:
+        if s >= n:
+            break
+        rows.append(
+            {
+                "step": s,
+                "date": res.dates[s].isoformat(),
+                "risk_weight": float(sum(res.weights[k][s] for k in risk_keys)),
+                "bond_weight": float(sum(res.weights[k][s] for k in bond_keys)),
+                "cash_weight": float(res.weights[cash_key][s]),
+                "drawdown": float(res.drawdown[s]),
+            }
+        )
+    return rows
+
+
+def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_days: int) -> str:
+    """生成实盘爬坡口径对照报告 (ramp-report.md)."""
+    lump = full_cmp["lump"]
+    ramp = full_cmp["ramp"]
+    drag_pp = (lump["cagr"] - ramp["cagr"]) * 100.0
+    mdd_impr_pp = (ramp["max_drawdown"] - lump["max_drawdown"]) * 100.0
+    worst_entry_mdd = min(e["ramp"]["first_year_mdd"] for e in entries)
+    worst_entry_mdd_lump = min(e["lump"]["first_year_mdd"] for e in entries)
+    mean_mdd_impr_pp = float(
+        np.mean([(e["ramp"]["first_year_mdd"] - e["lump"]["first_year_mdd"]) * 100.0 for e in entries])
+    )
+    lump_path_brief = "、".join(
+        f"第 {r['step']} 日 {r['risk_weight'] * 100:.1f}%" for r in full_cmp["lump_risk_path"]
+    )
+    first_year_label = lump["first_year_start"][:4]
+
+    def path_rows(side: str) -> str:
+        out = []
+        for row in full_cmp[f"{side}_risk_path"]:
+            prog = min(row["step"], ramp_days) / ramp_days
+            eff_cap = RAMP_START_RISK_CAP + (0.50 - RAMP_START_RISK_CAP) * prog
+            out.append(
+                f"| 第 {row['step']} 日 (`{row['date']}`) | {eff_cap * 100:.1f}% "
+                f"| {row['risk_weight'] * 100:.1f}% | {row['bond_weight'] * 100:.1f}% "
+                f"| {row['cash_weight'] * 100:.1f}% | {_fmt_pct(row['drawdown'])} |"
+            )
+        return "\n".join(out)
+
+    lines: list[str] = [
+        "# NoQ-Opt 实盘爬坡口径回测：分批进场 vs 一次性进场",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        f"> 回测区间：`{full_cmp['start_date']}` → `{full_cmp['end_date']}`（共 {full_cmp['trading_days']} 个交易日，含 2016 年完整预热）  ",
+        f"> 实盘爬坡计划：利率债底仓 40% 当日建满；风险仓（A+G，目标 ≤50%）自 25% 起步、{ramp_days} 个交易日（约 3 个自然月）线性爬至 50%，爬坡期内每 20 个交易日（约 1 个月）按当日线性目标步进加仓，期满后与 NoQ-Opt 稳态参数完全一致  ",
+        "> 对照基线：NoQ-Opt 一次性进场（同参数、同起点首日直接建满 40% 债底 + 50% 风险仓）  ",
+        "> **口径声明**：全表为 `E1` 口径 = A 股前复权 ETF（`510300/510500/512100/510880→512890`）真实股息实绩，与 [noqdii-report.md](noqdii-report.md) 同一面板、同一 NoQ-Opt 参数（`仅 L1，vol=5.5%，risk≤50% [A≤25/G≤25]，利率债底仓 40%`）。",
+        "",
+        "---",
+        "",
+        "## 零、三问直答",
+        "",
+        f"1. **① 爬坡对全期年化的拖累**：一次性进场全期 E1 年化 **{_fmt_pct(lump['cagr'])}**，爬坡口径 **{_fmt_pct(ramp['cagr'])}**，"
+        f"年化差 **{drag_pp:+.2f}pp**（负值 = 爬坡更高）——量级与再平衡路径依赖噪声同阶，"
+        f"应解读为「爬坡不产生可感知的长期收益损失」（进场方式差异集中体现在首年收益差 "
+        f"**{(ramp['first_year_return'] - lump['first_year_return']) * 100:+.2f}pp**）；"
+        f"全期 MDD 从 `{_fmt_pct(lump['max_drawdown'])}` 变为 `{_fmt_pct(ramp['max_drawdown'])}`（{mdd_impr_pp:+.2f}pp，正值 = 更浅），"
+        f"Calmar 由 `{lump['calmar']:.2f}` 变为 `{ramp['calmar']:.2f}`。",
+        "2. **② 对踩雷开场的首年最惨亏损改善**："
+        f"三个踩雷起跑日（2020-01-02 / 2022-01-04 / 2026-01-05）首年最惨亏损平均改善 **{mean_mdd_impr_pp:+.2f}pp**；"
+        f"三组中最差首年亏损，一次性进场为 `{_fmt_pct(worst_entry_mdd_lump)}`，爬坡进场为 `{_fmt_pct(worst_entry_mdd)}`（逐组数字见第二节）。",
+        "3. **③ 给老板的一句话「实盘计划预期收益」**：见下方结论。",
+        "",
+        "---",
+        "",
+        f"## 一、全周期爬坡 vs 一次性进场对照（{full_cmp['start_date']} → {full_cmp['end_date']}，E1）",
+        "",
+        f"| 进场方式 | 全期 CAGR | 全期 MDD (峰→谷) | Calmar | 年化波动 | 年化换手 | 年化费拖 | 成交笔数 | 罚金次数 | 首年 ({first_year_label}) 收益 | 首年 MDD |",
+        "| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| **一次性进场 (NoQ-Opt 基线)** | **{_fmt_pct(lump['cagr'])}** | {_fmt_pct(lump['max_drawdown'])} (`{lump['mdd_peak_date']}`→`{lump['mdd_trough_date']}`) | {lump['calmar']:.2f} | {_fmt_pct(lump['annual_vol'])} | {lump['annual_turnover_one_way'] * 100:.1f}% | {lump['annual_fee_drag_pct'] * 100:.3f}% | {lump['trade_count']} | {lump['penalty_redemption_count']} | {_fmt_pct(lump['first_year_return'], signed=True)} | {_fmt_pct(lump['first_year_mdd'])} |",
+        f"| **实盘爬坡进场 (分批建仓)** | **{_fmt_pct(ramp['cagr'])}** | {_fmt_pct(ramp['max_drawdown'])} (`{ramp['mdd_peak_date']}`→`{ramp['mdd_trough_date']}`) | {ramp['calmar']:.2f} | {_fmt_pct(ramp['annual_vol'])} | {ramp['annual_turnover_one_way'] * 100:.1f}% | {ramp['annual_fee_drag_pct'] * 100:.3f}% | {ramp['trade_count']} | {ramp['penalty_redemption_count']} | {_fmt_pct(ramp['first_year_return'], signed=True)} | {_fmt_pct(ramp['first_year_mdd'])} |",
+        "",
+        f"- **拖累拆解**：全期 {full_cmp['trading_days']} 个交易日中仅前 {ramp_days} 个（占比 "
+        f"{ramp_days / full_cmp['trading_days'] * 100:.1f}%）风险仓低于满配；首年（{first_year_label}）收益差 "
+        f"**{(ramp['first_year_return'] - lump['first_year_return']) * 100:+.2f}pp**"
+        f"（一次性 `{_fmt_pct(lump['first_year_return'], signed=True)}` vs 爬坡 `{_fmt_pct(ramp['first_year_return'], signed=True)}`）"
+        f"——进场方式的收益差集中在爬坡的 3 个月内。爬坡期满后仓位收敛、两条曲线长期并行，本例全期年化差 "
+        f"**{drag_pp:+.2f}pp**（负 = 爬坡更高）：该量级与路径依赖噪声同阶，不应解读为爬坡的稳定增益，"
+        f"而应解读为「长期年化几乎不受进场方式影响」。",
+        "",
+        "### 1.1 爬坡路径实录（有效风险上限线性爬升 vs 实际仓位）",
+        "",
+        "| 爬坡节点 | 当日线性风险上限 | 实际风险仓 (A+G) | 实际利率债底仓 | 短债中转池 | 组合回撤 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        path_rows("ramp"),
+        "",
+        f"对照组（一次性进场）同期风险仓路径：{lump_path_brief}。",
+        "",
+        "---",
+        "",
+        "## 二、踩雷入场三组：首年「爬坡 vs 一次性」对照（E1）",
+        "",
+        "| 入场日 | 踩雷背景 | 一次性首年收益 | 爬坡首年收益 | 首年收益差 | 一次性首年最惨亏损 | 爬坡首年最惨亏损 | 最惨亏损改善 | 一次性至 2026-12-11 年化 | 爬坡至 2026-12-11 年化 |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for e in entries:
+        lump_e = e["lump"]
+        ramp_e = e["ramp"]
+        lines.append(
+            f"| `{e['start_date']}` | {e['note']} "
+            f"| {_fmt_pct(lump_e['first_year_return'], signed=True)} | {_fmt_pct(ramp_e['first_year_return'], signed=True)} "
+            f"| {(e['first_year_return_delta']) * 100:+.2f}pp "
+            f"| {_fmt_pct(lump_e['first_year_mdd'])} | **{_fmt_pct(ramp_e['first_year_mdd'])}** "
+            f"| **{(e['first_year_mdd_delta']) * 100:+.2f}pp** "
+            f"| {_fmt_pct(lump_e['cagr'])} | {_fmt_pct(ramp_e['cagr'])} |"
+        )
+
+    lines.extend([
+        "",
+        "- **窗口口径注记**：首年 = 入场日 → 入场日 + 1 年（自然日）；2026-01-05 组首年窗口截至数据末端 `2026-12-11`（约 11.2 个月，非完整首年）。"
+        "「至 2026-12-11 年化」为该入场组全段运行的年化收益，展示爬坡期满后两条路径的收敛程度。",
+        f"- **最差踩雷开场（三组中首年最惨）**：一次性进场 `{_fmt_pct(worst_entry_mdd_lump)}` vs 爬坡进场 `{_fmt_pct(worst_entry_mdd)}`。",
+        "",
+        "---",
+        "",
+        "## 三、结论",
+        "",
+        f"1. **全期年化影响 {drag_pp:+.2f}pp**（{_fmt_pct(lump['cagr'])} → {_fmt_pct(ramp['cagr'])}，负值 = 爬坡更高）："
+        f"爬坡只影响全期中前 {ramp_days} 个交易日（占比 {ramp_days / full_cmp['trading_days'] * 100:.1f}%），长期年化几乎不受进场方式影响；"
+        f"全期 MDD 变化 {mdd_impr_pp:+.2f}pp（正值 = 爬坡更浅），Calmar 由 `{lump['calmar']:.2f}` 变为 `{ramp['calmar']:.2f}`。",
+        f"2. **踩雷开场首年最惨亏损**：三组平均改善 {mean_mdd_impr_pp:+.2f}pp，逐组见第二节；"
+        f"三组中最差首年亏损，一次性为 `{_fmt_pct(worst_entry_mdd_lump)}`，爬坡为 `{_fmt_pct(worst_entry_mdd)}`。",
+        f"3. **给老板的一句话**：按实盘分批进场计划执行 NoQ-Opt，全期年化预期约 **{_fmt_pct(lump['cagr'])}**"
+        f"（E1 实绩口径；爬坡口径实测 {_fmt_pct(ramp['cagr'])}，与一次性进场差异 {drag_pp:+.2f}pp 为路径噪声量级，"
+        f"长期年化预期不变），即使建仓即踩雷，首年最惨亏损也从一次性的 {_fmt_pct(worst_entry_mdd_lump)} 收窄至 "
+        f"**{_fmt_pct(worst_entry_mdd)}**——分批进场几乎不牺牲长期收益，却显著缓冲踩雷开场。",
+        "",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def run_noq_ramp_analysis(data_dir: Path, out_dir: Path) -> dict:
+    """运行 NoQ-Opt 实盘爬坡口径 (分批进场) vs 一次性进场对照回测 (E1), 输出报告与 JSON."""
+    repo = KlineRepository(DataStore(data_dir))
+    a_e1 = build_otc_assets(use_a_share_total_return_etf=True, include_star50=True, include_qdii=False)
+    p_e1 = load_proxy_panel(repo, a_e1)
+    risk_keys = tuple(a.key for a in a_e1 if a.category == "risk")
+    bond_keys = tuple(a.key for a in a_e1 if a.category == "bond")
+    cash_key = next(a.key for a in a_e1 if a.category == "cash")
+
+    # NoQ-Opt 稳态参数 (与 noqdii 模式推荐代表格完全一致); 爬坡只改进场方式, 不改稳态纪律
+    lump_cfg = _make_noqdii_cfg(a_cap=0.25, g_cap=0.25, vol=0.055, risk_cap=0.50, bond_weight=0.40)
+    ramp_cfg = replace(
+        lump_cfg,
+        ramp_trading_days=RAMP_TRADING_DAYS,
+        ramp_start_risk_cap=RAMP_START_RISK_CAP,
+        # 控波线不爬坡: 起步期风险仓小, 事前波动远低于 5.5%, L1 自然不绑定, 风险仓由线性上限主导
+        ramp_start_target_vol=lump_cfg.target_vol,
+        # 利率债底仓 40% 当日建满, 不参与爬坡
+        ramp_start_bond_weight=lump_cfg.bond_base_weight,
+    )
+
+    # 1) 全周期对照: 2017-01-03 起爬坡 vs 一次性 (E1)
+    r_lump = run_backtest(p_e1, a_e1, lump_cfg, stress_windows=())
+    r_ramp = run_backtest(p_e1, a_e1, ramp_cfg, stress_windows=())
+    fy_start = r_lump.dates[0]
+    fy_end = _first_year_end(fy_start)
+    full_cmp = {
+        "start_date": r_lump.dates[0].isoformat(),
+        "end_date": r_lump.dates[-1].isoformat(),
+        "trading_days": len(r_lump.dates),
+        "lump": _run_summary(r_lump, fy_start, fy_end),
+        "ramp": _run_summary(r_ramp, fy_start, fy_end),
+        "ramp_risk_path": _weight_path_rows(r_ramp, risk_keys, bond_keys, cash_key, RAMP_PATH_STEPS),
+        "lump_risk_path": _weight_path_rows(r_lump, risk_keys, bond_keys, cash_key, RAMP_PATH_STEPS),
+    }
+    full_cmp["cagr_drag"] = full_cmp["lump"]["cagr"] - full_cmp["ramp"]["cagr"]
+    full_cmp["mdd_delta"] = full_cmp["ramp"]["max_drawdown"] - full_cmp["lump"]["max_drawdown"]
+
+    # 2) 踩雷入场三组: 同一起跑日分别按一次性 / 爬坡进场, 跑至数据末端
+    entries: list[dict] = []
+    for code, sd, note in RAMP_ENTRY_STARTS:
+        fy_end_e = _first_year_end(sd)
+        rl = run_backtest(p_e1, a_e1, lump_cfg, backtest_start=sd, stress_windows=())
+        rr = run_backtest(p_e1, a_e1, ramp_cfg, backtest_start=sd, stress_windows=())
+        sl = _run_summary(rl, sd, fy_end_e)
+        sr = _run_summary(rr, sd, fy_end_e)
+        entries.append(
+            {
+                "code": code,
+                "start_date": sd.isoformat(),
+                "note": note,
+                "first_year_end": fy_end_e.isoformat(),
+                "lump": sl,
+                "ramp": sr,
+                "first_year_return_delta": sr["first_year_return"] - sl["first_year_return"],
+                "first_year_mdd_delta": sr["first_year_mdd"] - sl["first_year_mdd"],
+                "cagr_to_end_delta": sr["cagr"] - sl["cagr"],
+            }
+        )
+
+    report_md = _build_ramp_report_markdown(
+        full_cmp=full_cmp, entries=entries, ramp_days=RAMP_TRADING_DAYS
+    )
+    report_path = out_dir / "ramp-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary = {
+        "mode": "ramp",
+        "ramp_plan": {
+            "trading_days": RAMP_TRADING_DAYS,
+            "start_risk_cap": RAMP_START_RISK_CAP,
+            "final_risk_cap": lump_cfg.total_risk_cap,
+            "start_bond_weight": ramp_cfg.ramp_start_bond_weight,
+            "milestone_days": ramp_cfg.ramp_milestone_days,
+        },
+        "full_period": full_cmp,
+        "entries": entries,
+        "report": str(report_path),
+    }
+    metrics_path = out_dir / "ramp-metrics.json"
+    metrics_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_console()
     ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试或回撤×超额全定价网格并生成报告与图表")
     ap.add_argument(
         "--mode",
-        choices=("baseline", "grid", "robustness", "star50", "noqdii", "all"),
+        choices=("baseline", "grid", "robustness", "star50", "noqdii", "ramp", "all"),
         default="baseline",
-        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, robustness=12C定档稳健性验证, star50=科创50评估, noqdii=去QDII重定价, all=全部运行",
+        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, robustness=12C定档稳健性验证, star50=科创50评估, noqdii=去QDII重定价, ramp=实盘爬坡口径对照, all=全部运行",
     )
     ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
     ap.add_argument(
@@ -3983,6 +4284,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "noqdii":
         noq_summary = run_noqdii_repricing(data_dir, out_dir)
         print(json.dumps({"mode": "noqdii", "report": noq_summary["report"]}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.mode == "ramp":
+        ramp_summary = run_noq_ramp_analysis(data_dir, out_dir)
+        print(
+            json.dumps(
+                {
+                    "mode": "ramp",
+                    "report": ramp_summary["report"],
+                    "full_cagr_drag": ramp_summary["full_period"]["cagr_drag"],
+                    "entries_mdd_improvement": [
+                        {
+                            "start": e["start_date"],
+                            "lump_first_year_mdd": e["lump"]["first_year_mdd"],
+                            "ramp_first_year_mdd": e["ramp"]["first_year_mdd"],
+                            "mdd_delta": e["first_year_mdd_delta"],
+                        }
+                        for e in ramp_summary["entries"]
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
     repo = KlineRepository(DataStore(data_dir))
@@ -4134,6 +4459,7 @@ def main(argv: list[str] | None = None) -> int:
         rob_summary = run_12c_robustness(data_dir, out_dir)
         s50_summary = run_star50_evaluation(data_dir, out_dir)
         noq_summary = run_noqdii_repricing(data_dir, out_dir)
+        ramp_summary = run_noq_ramp_analysis(data_dir, out_dir)
         summary_json["grid_chart"] = grid_summary["chart"]
         summary_json["grid_report"] = grid_summary["report"]
         summary_json["robustness_chart"] = rob_summary["chart"]
@@ -4141,6 +4467,7 @@ def main(argv: list[str] | None = None) -> int:
         summary_json["star50_chart"] = s50_summary["chart"]
         summary_json["star50_report"] = s50_summary["report"]
         summary_json["noqdii_report"] = noq_summary["report"]
+        summary_json["ramp_report"] = ramp_summary["report"]
 
     print(json.dumps(summary_json, ensure_ascii=False, indent=2))
     return 0
