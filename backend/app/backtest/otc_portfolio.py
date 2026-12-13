@@ -1,4 +1,4 @@
-"""场外基金计划 Phase 0 -- 跨资产低回撤三层风控回测引擎.
+"""场外基金计划 Phase 0 -- 跨资产低回撤三层风控回测引擎 + 策略库注册表.
 
 严格隔离信号生成与成交模拟, 杜绝未来函数:
   - 信号日 t 仅使用 <= t 的收盘价、均线、波动率与组合净值
@@ -8,10 +8,18 @@
   - 常规再平衡按每 5 个交易日例行评估, 单资产偏离 >= 5% 或趋势档位变化才调仓
   - 任意交易日总净值回撤触及 -6% 时立即触发熔断 (风险仓位减半转入短债池),
     恢复须同时满足近 20 日组合波动率回落与资产站回均线, 分 3 批恢复.
+
+策略库 (STRATEGY_REGISTRY, 见「Stage 2: 策略库注册表」):
+  - base 配权策略: vol_target (现行) / static_band / momentum_rotation / risk_parity;
+  - overlay 叠加层: trend_overlay (L2) / circuit_breaker (L3) / dca_cashflow (月度定投);
+  - 所有策略共用上述摩擦引擎保证对比公平; 只收录周/月频低换手策略 (高频择时
+    在场外申赎摩擦下不可行, MACD 类高频指标明确不入库);
+  - run_backtest 不传 strategy 参数时逐位复现现行 vol_target 全三层默认行为.
 """
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Literal
@@ -266,6 +274,909 @@ class PricePanel:
     source_symbol: dict[str, list[str]] = field(default_factory=dict)
 
 
+# ================================================================
+# Stage 2: 策略库注册表 (base 配权策略 + overlay 叠加层)
+# ================================================================
+#
+# 设计铁律:
+#   1. 所有策略共享同一套场外摩擦引擎 (T+1/T+2 确认、7/30 天锁定与 1.5% 罚金、
+#      C 类服务费日计提), 保证横向对比公平;
+#   2. 只收录周/月频低换手策略 (场外申赎结构排斥高频择时);
+#   3. 不传 strategy 参数时保持现行 vol_target 全三层引擎, 逐位复现默认行为.
+
+
+ParamType = Literal["number", "integer", "enum", "sleeve_weights"]
+
+# 场外基金计划标准资产桶 (sleeve_weights 参数的合法键)
+OTC_SLEEVE_KEYS: tuple[str, ...] = ("a_share", "qdii", "gold", "bond")
+
+# 评估频率 -> 例行评估间隔交易日数
+EVAL_FREQ_TRADING_DAYS: dict[str, int] = {"weekly": 5, "monthly": 21}
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    """单个策略参数的前端友好 schema (key-value, 带默认值与取值范围)."""
+
+    key: str
+    label: str
+    type: ParamType
+    default: float | int | str | dict[str, float]
+    minimum: float | None = None
+    maximum: float | None = None
+    choices: tuple[str, ...] | None = None  # enum 合法取值
+    sleeve_keys: tuple[str, ...] | None = None  # sleeve_weights 合法键
+    description: str = ""
+
+    def to_dict(self) -> dict:
+        out: dict = {
+            "key": self.key,
+            "label": self.label,
+            "type": self.type,
+            "default": self.default,
+            "description": self.description,
+        }
+        if self.minimum is not None:
+            out["min"] = self.minimum
+        if self.maximum is not None:
+            out["max"] = self.maximum
+        if self.choices is not None:
+            out["choices"] = list(self.choices)
+        if self.sleeve_keys is not None:
+            out["sleeve_keys"] = list(self.sleeve_keys)
+        return out
+
+
+@dataclass(frozen=True)
+class StrategySpec:
+    """策略注册表条目: base 决定目标配权, overlay 叠加在任意 base 之上."""
+
+    key: str
+    label: str
+    kind: Literal["base", "overlay"]
+    description: str
+    params: tuple[ParamSpec, ...] = ()
+    # base 策略不显式指定 overlay 时的默认叠加集 (vol_target 保持现行 L2+L3 默认)
+    default_overlays: tuple[str, ...] = ()
+
+
+STRATEGY_REGISTRY: dict[str, StrategySpec] = {
+    # ---- base: 配权策略 (决定目标权重) ----
+    "vol_target": StrategySpec(
+        key="vol_target",
+        label="波动率配权 (现行引擎)",
+        kind="base",
+        description=(
+            "事前波动率倒数配比 + 组合目标波动率锁波 + 桶/单资产上限截断, "
+            "即现行三层引擎的第一层; NoQ-Opt / 12C 均为该策略的参数实例."
+        ),
+        default_overlays=("trend_overlay", "circuit_breaker"),
+        params=(
+            ParamSpec("vol_window", "波动率窗口 (交易日)", "integer", 60, 20, 250),
+            ParamSpec("target_vol", "组合目标年化波动率", "number", 0.07, 0.01, 0.30),
+            ParamSpec("total_risk_cap", "风险资产总上限", "number", 0.70, 0.10, 1.00),
+            ParamSpec("bond_base_weight", "中长债压舱底仓", "number", 0.25, 0.0, 0.60),
+            ParamSpec("max_single_asset_weight", "单资产权重上限", "number", 0.25, 0.05, 1.00),
+            ParamSpec("sleeve_cap_a_share", "A 股桶上限", "number", 0.25, 0.05, 1.00),
+            ParamSpec("sleeve_cap_qdii", "QDII 桶上限", "number", 0.25, 0.05, 1.00),
+            ParamSpec("sleeve_cap_gold", "黄金桶上限", "number", 0.20, 0.05, 1.00),
+            ParamSpec("drift_threshold", "再平衡偏离阈值", "number", 0.05, 0.005, 0.50),
+            ParamSpec("rebalance_every_n_days", "例行评估间隔 (交易日)", "integer", 5, 1, 63),
+        ),
+    ),
+    "static_band": StrategySpec(
+        key="static_band",
+        label="固定比例 + 偏离带再平衡",
+        kind="base",
+        description=(
+            "按各桶固定比例持有, 单桶权重偏离带宽 ±X% 时回到目标比例; "
+            "桶内多资产均分并受单资产上限约束."
+        ),
+        params=(
+            ParamSpec(
+                "sleeve_weights",
+                "各桶目标权重",
+                "sleeve_weights",
+                {"a_share": 0.20, "qdii": 0.15, "gold": 0.10, "bond": 0.35},
+                sleeve_keys=OTC_SLEEVE_KEYS,
+                description="未指定的桶权重为 0; 剩余权重归短债/现金中转池.",
+            ),
+            ParamSpec("band", "偏离带宽度 (绝对权重)", "number", 0.05, 0.005, 0.50),
+            ParamSpec(
+                "eval_freq", "评估频率", "enum", "weekly", choices=("weekly", "monthly")
+            ),
+        ),
+    ),
+    "momentum_rotation": StrategySpec(
+        key="momentum_rotation",
+        label="跨资产动量轮动",
+        kind="base",
+        description=(
+            "按回看期总收益对全部风险资产排名, 持有前 N 名 (进出带缓冲防频繁换仓); "
+            "持有集均分风险预算并受桶/单资产上限约束, 其余资金停泊中长债与短债池."
+        ),
+        params=(
+            ParamSpec("lookback_days", "动量回看期 (交易日)", "integer", 243, 60, 504),
+            ParamSpec("min_history_days", "最少动量历史 (交易日)", "integer", 60, 20, 252),
+            ParamSpec("top_n", "持有前 N 名", "integer", 3, 1, 8),
+            ParamSpec("entry_buffer", "进入缓冲 (名次)", "integer", 0, 0, 5),
+            ParamSpec("exit_buffer", "退出缓冲 (名次)", "integer", 1, 0, 5),
+            ParamSpec("risk_budget", "轮动仓总预算", "number", 0.60, 0.10, 1.00),
+            ParamSpec("bond_weight", "中长债底仓", "number", 0.25, 0.0, 0.80),
+            ParamSpec(
+                "eval_freq",
+                "换仓评估频率",
+                "enum",
+                "monthly",
+                choices=("weekly", "monthly"),
+                description="例行换仓节奏; 熔断触发/恢复当日引擎会额外重估目标权重 (仍只用 <= t 数据).",
+            ),
+        ),
+    ),
+    "risk_parity": StrategySpec(
+        key="risk_parity",
+        label="等风险贡献配权",
+        kind="base",
+        description=(
+            "全部非现金资产 (风险 + 中长债) 求解等风险贡献权重 (ERC), "
+            "桶上限与单资产上限触顶后其余资产在剩余预算内重新求解; "
+            "防御 (中长债) 桶有独立上限; 短债承接余量."
+        ),
+        params=(
+            ParamSpec("cov_window", "协方差窗口 (交易日)", "integer", 60, 20, 250),
+            ParamSpec("bond_sleeve_cap", "防御 (中长债) 桶上限", "number", 0.50, 0.05, 0.95),
+        ),
+    ),
+    # ---- overlay: 叠加层 (可与任意 base 组合) ----
+    "trend_overlay": StrategySpec(
+        key="trend_overlay",
+        label="MA 双线分档趋势滤网 (L2)",
+        kind="overlay",
+        description=(
+            "现行第二层趋势滤网: 现价站上快慢双线满仓系数 1.0, 仅站稳一条 0.5, "
+            "双线下方 0.0; QDII 以慢线为主开关并带 ±X% 滞回缓冲带."
+        ),
+        params=(
+            ParamSpec("ma_fast", "快均线 (交易日)", "integer", 60, 5, 250),
+            ParamSpec("ma_slow", "慢均线 (交易日)", "integer", 120, 20, 500),
+            ParamSpec("qdii_buffer", "QDII 滞回缓冲带 (±)", "number", 0.02, 0.0, 0.20),
+        ),
+    ),
+    "circuit_breaker": StrategySpec(
+        key="circuit_breaker",
+        label="总回撤熔断削半 + 分批恢复 (L3)",
+        kind="overlay",
+        description=(
+            "现行第三层熔断: 组合自参考峰回撤触及触发线时风险仓位乘削减系数, "
+            "近 20 日组合波动率回落且风险资产站回均线后分 3 批恢复."
+        ),
+        params=(
+            ParamSpec("drawdown_trigger", "回撤触发线", "number", -0.06, -0.50, -0.005),
+            ParamSpec("cut_multiplier", "触发后风险仓系数", "number", 0.50, 0.05, 0.95),
+            ParamSpec("recover_vol_max", "恢复波动率上限", "number", 0.08, 0.01, 0.50),
+            ParamSpec("step_cooldown_days", "恢复阶梯间隔 (交易日)", "integer", 10, 1, 60),
+        ),
+    ),
+    "dca_cashflow": StrategySpec(
+        key="dca_cashflow",
+        label="月度现金流追加 (定投)",
+        kind="overlay",
+        description=(
+            "每月首个交易日向组合追加固定金额外部现金流; 净值口径改为 "
+            "TWR (时间加权) / MWR (资金加权内部收益率) 双列, 可叠加于任意 base."
+        ),
+        params=(
+            ParamSpec("monthly_amount", "每月追加金额 (元)", "number", 10_000.0, 100.0, 10_000_000.0),
+        ),
+    ),
+}
+
+
+def describe_strategy_registry() -> dict:
+    """导出注册表 schema (前端可直接渲染策略下拉与参数表单)."""
+    return {
+        "sleeve_keys": list(OTC_SLEEVE_KEYS),
+        "eval_freq_days": dict(EVAL_FREQ_TRADING_DAYS),
+        "strategies": [
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "kind": spec.kind,
+                "description": spec.description,
+                "default_overlays": list(spec.default_overlays),
+                "params": [p.to_dict() for p in spec.params],
+            }
+            for spec in STRATEGY_REGISTRY.values()
+        ],
+    }
+
+
+def _validate_param_value(spec: ParamSpec, value: object, *, owner: str) -> float | int | str | dict[str, float]:
+    """校验并归一单个参数值 (fail-closed, 报错信息含参数名与合法范围)."""
+    if spec.type in ("number", "integer"):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{owner} 参数 {spec.key} 需要数值, 收到 {type(value).__name__}")
+        if not math.isfinite(float(value)):
+            raise ValueError(f"{owner} 参数 {spec.key} 必须为有限数值")
+        if spec.type == "integer" and int(value) != value:
+            raise ValueError(f"{owner} 参数 {spec.key} 必须为整数, 收到 {value}")
+        val: float | int = int(value) if spec.type == "integer" else float(value)
+        if spec.minimum is not None and val < spec.minimum:
+            raise ValueError(f"{owner} 参数 {spec.key}={val} 低于下限 {spec.minimum}")
+        if spec.maximum is not None and val > spec.maximum:
+            raise ValueError(f"{owner} 参数 {spec.key}={val} 超过上限 {spec.maximum}")
+        return val
+    if spec.type == "enum":
+        if value not in (spec.choices or ()):
+            raise ValueError(
+                f"{owner} 参数 {spec.key} 必须为 {list(spec.choices or ())} 之一, 收到 {value!r}"
+            )
+        return str(value)
+    if spec.type == "sleeve_weights":
+        if not isinstance(value, dict):
+            raise ValueError(f"{owner} 参数 {spec.key} 需要对象 (桶名 -> 权重), 收到 {type(value).__name__}")
+        legal = spec.sleeve_keys or OTC_SLEEVE_KEYS
+        out: dict[str, float] = {}
+        for k, v in value.items():
+            if k not in legal:
+                raise ValueError(f"{owner} 参数 {spec.key} 含未知桶 {k!r} (合法桶: {list(legal)})")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"{owner} 参数 {spec.key}[{k}] 需要数值")
+            if v < 0.0 or v > 1.0:
+                raise ValueError(f"{owner} 参数 {spec.key}[{k}]={v} 超出 [0, 1]")
+            out[str(k)] = float(v)
+        return out
+    raise ValueError(f"{owner} 参数 {spec.key} 类型 {spec.type} 未支持")  # pragma: no cover
+
+
+def validate_strategy_params(
+    strategy_key: str,
+    params: object,
+    *,
+    strict_unknown: bool = True,
+) -> dict:
+    """按注册表 schema 校验用户提供的参数, 返回仅含已提供键的合法参数 dict.
+
+    - 未知策略 / 未知参数 / 类型与范围违规均抛 ValueError (中文报错);
+    - 返回值不含未提供键 (默认值仅在 `_strategy_full_params` 中合并),
+      以保证未指定的 vol_target 旋钮继续沿用调用方 StrategyConfig 的现值.
+    """
+    spec = STRATEGY_REGISTRY.get(strategy_key)
+    if spec is None:
+        legal = sorted(STRATEGY_REGISTRY)
+        raise ValueError(f"未知策略 {strategy_key!r} (合法键: {legal})")
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError(f"策略 {strategy_key} 参数必须是 JSON 对象, 收到 {type(params).__name__}")
+    known = {p.key: p for p in spec.params}
+    if strict_unknown:
+        for k in params:
+            if k not in known:
+                raise ValueError(
+                    f"策略 {strategy_key} 不存在参数 {k!r} (合法参数: {sorted(known)})"
+                )
+    return {
+        k: _validate_param_value(known[k], v, owner=strategy_key)
+        for k, v in params.items()
+        if k in known
+    }
+
+
+def _strategy_full_params(strategy_key: str, provided: dict) -> dict:
+    """合并默认值与已提供参数, 供策略内部逻辑使用 (含跨字段约束校验)."""
+    spec = STRATEGY_REGISTRY[strategy_key]
+    full: dict = {p.key: p.default for p in spec.params}
+    for p in spec.params:
+        if p.key in provided:
+            if p.type == "sleeve_weights":
+                merged = dict(p.default) if isinstance(p.default, dict) else {}
+                merged.update(provided[p.key])
+                full[p.key] = merged
+            else:
+                full[p.key] = provided[p.key]
+    _validate_cross_fields(strategy_key, full)
+    return full
+
+
+def _validate_cross_fields(strategy_key: str, full: dict) -> None:
+    """跨字段约束校验 (ma_slow > ma_fast / 权重和 / 回看期 >= 最少历史)."""
+    owner = strategy_key
+    if (
+        strategy_key == "trend_overlay"
+        and full.get("ma_fast")
+        and full.get("ma_slow")
+        and full["ma_slow"] <= full["ma_fast"]
+    ):
+        raise ValueError(
+            f"{owner} 参数 ma_slow ({full['ma_slow']}) 必须大于 ma_fast ({full['ma_fast']})"
+        )
+    if strategy_key == "static_band":
+        w = full.get("sleeve_weights") or {}
+        total = sum(v for v in w.values())
+        if total > 1.0 + 1e-9:
+            raise ValueError(f"{owner} 参数 sleeve_weights 之和 {total:.4f} 超过 1.0 (短债池无负权重)")
+    if strategy_key == "momentum_rotation" and full["lookback_days"] < full["min_history_days"]:
+        raise ValueError(
+            f"{owner} 参数 lookback_days ({full['lookback_days']}) 不得小于 "
+            f"min_history_days ({full['min_history_days']})"
+        )
+
+
+@dataclass(frozen=True)
+class StrategyPlan:
+    """一次回测的完整策略组合: base + overlays (参数已经 schema 校验)."""
+
+    base: str
+    base_params: dict[str, float | int | str | dict[str, float]] = field(default_factory=dict)
+    overlays: tuple[str, ...] = ()
+    overlay_params: dict[str, dict[str, float | int | str | dict[str, float]]] = field(
+        default_factory=dict
+    )
+
+    def describe(self) -> dict:
+        """人读摘要 (报告 / 日志用)."""
+        return {
+            "base": self.base,
+            "base_params": self.base_params,
+            "overlays": list(self.overlays),
+            "overlay_params": self.overlay_params,
+        }
+
+
+def build_strategy_plan(
+    base: str,
+    base_params: dict | None = None,
+    overlays: tuple[str, ...] | list[str] | None = None,
+    overlay_params: dict[str, dict] | None = None,
+) -> StrategyPlan:
+    """构建并整体校验策略组合计划 (base 必须为 base 策略, overlay 必须为 overlay 策略)."""
+    base_spec = STRATEGY_REGISTRY.get(base)
+    if base_spec is None or base_spec.kind != "base":
+        legal = sorted(k for k, s in STRATEGY_REGISTRY.items() if s.kind == "base")
+        raise ValueError(f"未知 base 策略 {base!r} (合法键: {legal})")
+
+    ov_list: list[str] = []
+    for ov in overlays or ():
+        ov_spec = STRATEGY_REGISTRY.get(ov)
+        if ov_spec is None or ov_spec.kind != "overlay":
+            legal = sorted(k for k, s in STRATEGY_REGISTRY.items() if s.kind == "overlay")
+            raise ValueError(f"未知 overlay {ov!r} (合法键: {legal})")
+        if ov in ov_list:
+            raise ValueError(f"overlay {ov!r} 重复指定")
+        ov_list.append(ov)
+
+    if overlay_params:
+        for ov_key in overlay_params:
+            if ov_key not in ov_list:
+                raise ValueError(f"overlay_params 含未启用的 overlay {ov_key!r} 的参数")
+
+    validated_base = validate_strategy_params(base, base_params)
+    validated_overlays: dict[str, dict] = {
+        ov: validate_strategy_params(ov, (overlay_params or {}).get(ov)) for ov in ov_list
+    }
+    # 触发跨字段约束校验 (ma_slow > ma_fast / 权重和 / 回看期约束), fail-closed 于构建期
+    _strategy_full_params(base, validated_base)
+    for ov, ov_params in validated_overlays.items():
+        _strategy_full_params(ov, ov_params)
+
+    return StrategyPlan(
+        base=base,
+        base_params=validated_base,
+        overlays=tuple(ov_list),
+        overlay_params=validated_overlays,
+    )
+
+
+# vol_target 策略参数 -> StrategyConfig 字段映射 (仅显式提供的键覆盖 cfg)
+_VOL_TARGET_CFG_FIELDS: dict[str, str] = {
+    "vol_window": "vol_window",
+    "target_vol": "target_vol",
+    "total_risk_cap": "total_risk_cap",
+    "bond_base_weight": "bond_base_weight",
+    "max_single_asset_weight": "max_single_asset_weight",
+    "drift_threshold": "drift_threshold",
+    "rebalance_every_n_days": "rebalance_every_n_days",
+}
+_VOL_TARGET_SLEEVE_PARAM_TO_KEY = {
+    "sleeve_cap_a_share": "a_share",
+    "sleeve_cap_qdii": "qdii",
+    "sleeve_cap_gold": "gold",
+}
+_TREND_CFG_FIELDS: dict[str, str] = {
+    "ma_fast": "ma_fast",
+    "ma_slow": "ma_slow",
+    "qdii_buffer": "qdii_ma_buffer",
+}
+_CB_CFG_FIELDS: dict[str, str] = {
+    "drawdown_trigger": "cb_drawdown_trigger",
+    "cut_multiplier": "cb_cut_multiplier",
+    "recover_vol_max": "cb_recover_vol_max",
+    "step_cooldown_days": "cb_step_cooldown_days",
+}
+
+
+@dataclass
+class WeightContext:
+    """base 策略在例行评估日收到的因果上下文 (仅含 <= t 的数据)."""
+
+    panel: PricePanel
+    assets: tuple[AssetSpec, ...]
+    cfg: StrategyConfig
+    t: int  # 当前评估日在价格面板中的索引
+    step: int  # 回测内交易日步数
+    active_mask: np.ndarray  # 已上市且满预热窗口的资产 (shape: M)
+    returns_window: np.ndarray  # 近 vol_window 个交易日收益率矩阵 (仅 vol_target 使用)
+    state: dict  # 跨评估日持久状态 (momentum 迟滞等)
+
+
+def _base_vol_target_weights(ctx: WeightContext) -> tuple[dict[str, float], float]:
+    """base=vol_target: 现行第一层事前波动率配权 (逐位复现 compute_layer1_target_weights)."""
+    return compute_layer1_target_weights(
+        ctx.returns_window, ctx.assets, ctx.cfg, active_mask=ctx.active_mask
+    )
+
+
+def _asset_col_map(assets: tuple[AssetSpec, ...]) -> dict[str, int]:
+    return {a.key: i for i, a in enumerate(assets)}
+
+
+def _active_non_cash(
+    assets: tuple[AssetSpec, ...], active: np.ndarray, *, sleeves: tuple[str, ...] | None = None
+) -> list[AssetSpec]:
+    """筛选已上市/已预热且属于指定桶的非现金资产."""
+    return [
+        a
+        for i, a in enumerate(assets)
+        if a.category != "cash" and active[i] and (sleeves is None or a.sleeve in sleeves)
+    ]
+
+
+def _sleeve_weights_to_asset_weights(
+    sleeve_budgets: dict[str, float],
+    members: dict[str, list[AssetSpec]],
+    *,
+    single_cap: float,
+    equal_split: bool,
+    inv_vols: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """桶预算 -> 桶内单资产权重 (均分或倒波动率, 单资产上限截断并桶内重分配)."""
+    out: dict[str, float] = {}
+    for sleeve, budget in sleeve_budgets.items():
+        spec_list = members.get(sleeve, [])
+        if not spec_list or budget <= 1e-12:
+            continue
+        if equal_split or inv_vols is None:
+            iv = {a.key: 1.0 for a in spec_list}
+        else:
+            iv = {a.key: max(inv_vols.get(a.key, 1.0), 1e-6) for a in spec_list}
+        caps = {a.key: single_cap for a in spec_list}
+        allocated = _allocate_capped_inverse_vol(iv, caps, budget)
+        for k, w in allocated.items():
+            out[k] = w
+    return out
+
+
+def _make_static_band_fn(params: dict):
+    """base=static_band: 固定桶比例 + 桶内均分 (单资产上限截断)."""
+    sleeve_w: dict[str, float] = {k: float(v) for k, v in params["sleeve_weights"].items()}
+
+    def fn(ctx: WeightContext) -> tuple[dict[str, float], float]:
+        assets = ctx.assets
+        pool_sleeves = {a.sleeve for a in assets}
+        unknown = sorted(set(sleeve_w) - pool_sleeves)
+        if unknown:
+            raise ValueError(
+                f"static_band 参数 sleeve_weights 引用了资产池中不存在的桶 {unknown} "
+                f"(资产池实际桶: {sorted(pool_sleeves)})"
+            )
+        base_w: dict[str, float] = {a.key: 0.0 for a in assets}
+        members: dict[str, list[AssetSpec]] = {
+            sleeve: _active_non_cash(assets, ctx.active_mask, sleeves=(sleeve,)) for sleeve in sleeve_w
+        }
+        allocated = _sleeve_weights_to_asset_weights(
+            dict(sleeve_w), members, single_cap=ctx.cfg.max_single_asset_weight, equal_split=True
+        )
+        base_w.update(allocated)
+        ex_vol = _ex_ante_portfolio_vol(base_w, assets, ctx.returns_window, ctx.active_mask)
+        return base_w, ex_vol
+
+    return fn
+
+
+def _momentum_target_holding(
+    ranked_keys: list[str],
+    held: frozenset[str],
+    top_n: int,
+    entry_buffer: int,
+    exit_buffer: int,
+) -> tuple[list[str], list[str], list[str]]:
+    """带进出缓冲的轮动持有集选择.
+
+    - 排名 (0 起) < top_n + exit_buffer 的已持有资产继续持有;
+    - 空位由排名 < top_n - entry_buffer 的未持有资产递补;
+    - 首次建仓 (held 为空) 直接取前 top_n.
+    返回 (目标持有集, 新进入, 被剔除).
+    """
+    rank = {k: i for i, k in enumerate(ranked_keys)}
+    if not held:
+        target = list(ranked_keys[:top_n])
+        return target, list(target), []
+    keep = [k for k in held if k in rank and rank[k] < top_n + exit_buffer]
+    dropped = [k for k in held if k not in keep]
+    candidates = [k for k in ranked_keys if k not in held and rank[k] < top_n - entry_buffer]
+    vacancies = max(0, top_n - len(keep))
+    entered = candidates[:vacancies]
+    target = keep + entered
+    return target, entered, dropped
+
+
+def _make_momentum_fn(params: dict):
+    """base=momentum_rotation: 回看期动量排名 + 迟滞持有集 + 均分风险预算."""
+    lookback = int(params["lookback_days"])
+    min_hist = int(params["min_history_days"])
+    top_n = int(params["top_n"])
+    entry_buf = int(params["entry_buffer"])
+    exit_buf = int(params["exit_buffer"])
+    risk_budget = float(params["risk_budget"])
+    bond_weight = float(params["bond_weight"])
+
+    def fn(ctx: WeightContext) -> tuple[dict[str, float], float]:
+        assets = ctx.assets
+        panel = ctx.panel
+        t = ctx.t
+        prices = panel.prices
+        base_w: dict[str, float] = {a.key: 0.0 for a in assets}
+
+        # 1) 严格因果动量打分: 回看窗口内首个有效价 -> t 收盘的总收益 (历史不足 min_hist 剔除)
+        scores: list[tuple[float, str]] = []
+        key_to_col = _asset_col_map(assets)
+        risk_specs = [
+            a for i, a in enumerate(assets) if a.category == "risk" and ctx.active_mask[i]
+        ]
+        for a in risk_specs:
+            col = key_to_col[a.key]
+            win_start = max(0, t - lookback + 1)
+            ref_p: float | None = None
+            valid_days = 0
+            for tt in range(win_start, t + 1):
+                p = prices[tt, col]
+                if np.isfinite(p) and p > 0:
+                    if ref_p is None:
+                        ref_p = float(p)
+                    valid_days += 1
+            p_now = float(prices[t, col]) if np.isfinite(prices[t, col]) else 0.0
+            if ref_p is not None and ref_p > 0 and valid_days >= min_hist and p_now > 0:
+                scores.append((p_now / ref_p - 1.0, a.key))
+        ranked_keys = [k for _s, k in sorted(scores, key=lambda x: (-x[0], x[1]))]
+
+        held = ctx.state.get("momentum_held", frozenset())
+        target, entered, dropped = _momentum_target_holding(
+            ranked_keys, held, top_n, entry_buf, exit_buf
+        )
+        ctx.state["momentum_held"] = frozenset(target)
+        # 成员变动无论偏离阈值大小都强制调仓 (轮动语义)
+        if entered or dropped:
+            ctx.state["force_trade_keys"] = set(entered) | set(dropped)
+
+        # 2) 持有集均分风险预算: 先按桶 (持有个数) 分桶预算并执行桶上限, 桶内均分并截断单资产上限
+        hold_set = set(target)
+        if hold_set:
+            by_sleeve: dict[str, list[AssetSpec]] = {}
+            for a in risk_specs:
+                if a.key in hold_set:
+                    by_sleeve.setdefault(a.sleeve, []).append(a)
+            inv_vols = {s: float(len(members)) for s, members in by_sleeve.items()}
+            sleeve_caps = {s: ctx.cfg.sleeve_caps.get(s, ctx.cfg.max_single_asset_weight) for s in by_sleeve}
+            sleeve_budgets = _allocate_capped_inverse_vol(inv_vols, sleeve_caps, risk_budget)
+            allocated = _sleeve_weights_to_asset_weights(
+                sleeve_budgets,
+                by_sleeve,
+                single_cap=ctx.cfg.max_single_asset_weight,
+                equal_split=True,
+            )
+            base_w.update(allocated)
+
+        # 3) 中长债底仓: 桶内倒波动率配权 (与 vol_target 防御端同法)
+        bond_assets = _active_non_cash(assets, ctx.active_mask, sleeves=("bond",))
+        if bond_assets and bond_weight > 0:
+            vols = _window_annualized_vols(ctx.returns_window, assets)
+            bond_iv = {a.key: 1.0 / max(vols[a.key], ctx.cfg.bond_vol_floor) for a in bond_assets}
+            bond_alloc = _allocate_capped_inverse_vol(
+                bond_iv, {a.key: ctx.cfg.max_single_asset_weight for a in bond_assets}, bond_weight
+            )
+            base_w.update(bond_alloc)
+
+        ex_vol = _ex_ante_portfolio_vol(base_w, assets, ctx.returns_window, ctx.active_mask)
+        return base_w, ex_vol
+
+    return fn
+
+
+def _window_annualized_vols(returns_window: np.ndarray, assets: tuple[AssetSpec, ...]) -> dict[str, float]:
+    """近窗口各资产年化波动率 (与 L1 同口径: sample std, ddof=1)."""
+    clean = np.where(np.isfinite(returns_window), returns_window, 0.0)
+    vols = np.std(clean, axis=0, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)
+    return {a.key: float(v) for a, v in zip(assets, vols, strict=False)}
+
+
+def _ex_ante_portfolio_vol(
+    base_w: dict[str, float],
+    assets: tuple[AssetSpec, ...],
+    returns_window: np.ndarray,
+    active: np.ndarray,
+) -> float:
+    """给定权重的组合事前年化波动率 (不缩放, 供报表连续性)."""
+    clean = np.where(np.isfinite(returns_window), returns_window, 0.0)
+    w_vec = np.array([base_w.get(a.key, 0.0) for a in assets], dtype=np.float64)
+    cov = np.atleast_2d(np.cov(clean, rowvar=False, ddof=1)) * TRADING_DAYS_PER_YEAR
+    cov = np.where(np.isfinite(cov), cov, 0.0)
+    inactive = np.where(~np.asarray(active, dtype=bool))[0]
+    if inactive.size:
+        cov[inactive, :] = 0.0
+        cov[:, inactive] = 0.0
+    return math.sqrt(max(float(w_vec @ cov @ w_vec), 0.0))
+
+
+def _solve_erc_weights(cov: np.ndarray, max_iter: int = 200, tol: float = 1e-10) -> np.ndarray:
+    """等风险贡献 (ERC) 权重: Spinu 凸问题 0.5 y'Σy - (1/n)Σln(y) 的坐标轮换精确解.
+
+    返回归一化权重 (各资产风险贡献相等); 协方差必须已剔除无效资产行列.
+    """
+    n = cov.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    if n == 1:
+        return np.ones(1, dtype=np.float64)
+    y = np.full(n, 1.0 / n, dtype=np.float64)
+    for _ in range(max_iter):
+        y_prev = y.copy()
+        for i in range(n):
+            a = max(float(cov[i, i]), 1e-16)
+            b = float(cov[i] @ y) - a * y[i]
+            y[i] = (-b + math.sqrt(b * b + 4.0 * a / n)) / (2.0 * a)
+        if float(np.max(np.abs(y - y_prev))) <= tol * max(float(np.max(y)), 1e-12):
+            break
+    total = float(y.sum())
+    if total <= 0 or not math.isfinite(total):
+        return np.full(n, 1.0 / n, dtype=np.float64)
+    return y / total
+
+
+def _capped_erc_weights(
+    spec_list: list[AssetSpec],
+    cov: np.ndarray,  # 仅含 spec_list 对应资产, 已剔除无效行列
+    asset_caps: dict[str, float],
+    sleeve_caps: dict[str, float],
+    budget: float,
+) -> dict[str, float]:
+    """ERC + 桶上限/单资产上限迭代截断: 触顶桶整体钉在上限, 其余资产在剩余预算内重解 ERC."""
+    n = len(spec_list)
+    if n == 0 or budget <= 1e-12:
+        return {}
+    keys = [a.key for a in spec_list]
+    sleeve_of = {a.key: a.sleeve for a in spec_list}
+    frozen: dict[str, float] = {}
+    free_idx = list(range(n))
+
+    for _ in range(n + 1):
+        remaining_budget = budget - sum(frozen.values())
+        if remaining_budget <= 1e-12 or not free_idx:
+            for i in free_idx:
+                frozen.setdefault(keys[i], 0.0)
+            break
+        sub_cov = cov[np.ix_(free_idx, free_idx)]
+        w_free = _solve_erc_weights(sub_cov) * remaining_budget
+        weights = dict(frozen)
+        for pos, i in enumerate(free_idx):
+            weights[keys[i]] = float(w_free[pos])
+
+        # 先检查桶上限违例 (桶合计需含已冻结部分) -> 整桶钉顶 (保留桶内相对权重)
+        frozen_sleeve_sum: dict[str, float] = {}
+        for k, w in frozen.items():
+            s = sleeve_of[k]
+            frozen_sleeve_sum[s] = frozen_sleeve_sum.get(s, 0.0) + w
+        free_sleeve_sum: dict[str, float] = {}
+        sleeve_sums = dict(frozen_sleeve_sum)
+        for i in free_idx:
+            s = sleeve_of[keys[i]]
+            free_sleeve_sum[s] = free_sleeve_sum.get(s, 0.0) + weights[keys[i]]
+            sleeve_sums[s] = sleeve_sums.get(s, 0.0) + weights[keys[i]]
+        violated_sleeves = [
+            s
+            for s, s_sum in sleeve_sums.items()
+            if s_sum > sleeve_caps.get(s, 1.0) + 1e-9
+        ]
+        if violated_sleeves:
+            for s in violated_sleeves:
+                cap = sleeve_caps.get(s, 1.0)
+                f_sum = frozen_sleeve_sum.get(s, 0.0)
+                s_free = free_sleeve_sum.get(s, 0.0)
+                if s_free > 1e-12:
+                    scale = max(0.0, cap - f_sum) / s_free
+                    for i in list(free_idx):
+                        if sleeve_of[keys[i]] == s:
+                            # 桶内钉顶时单资产上限仍然生效 (桶上限不豁免单资产纪律)
+                            frozen[keys[i]] = min(
+                                weights[keys[i]] * scale, asset_caps.get(keys[i], 1.0)
+                            )
+                            free_idx.remove(i)
+                elif f_sum > cap + 1e-9:
+                    # 已冻结部分自身超限: 等比缩回桶上限
+                    for k in list(frozen):
+                        if sleeve_of[k] == s:
+                            frozen[k] *= cap / f_sum
+            continue
+        # 再检查单资产上限违例 -> 单资产钉顶
+        over_assets = [
+            i for i in free_idx if weights[keys[i]] > asset_caps.get(keys[i], 1.0) + 1e-9
+        ]
+        if over_assets:
+            for i in over_assets:
+                frozen[keys[i]] = asset_caps.get(keys[i], 1.0)
+                free_idx.remove(i)
+            continue
+        return weights
+
+    return frozen
+
+
+def _make_risk_parity_fn(params: dict):
+    """base=risk_parity: 全部非现金资产等风险贡献 + 桶/单资产上限截断."""
+    bond_sleeve_cap = float(params["bond_sleeve_cap"])
+
+    def fn(ctx: WeightContext) -> tuple[dict[str, float], float]:
+        assets = ctx.assets
+        base_w: dict[str, float] = {a.key: 0.0 for a in assets}
+        specs = _active_non_cash(assets, ctx.active_mask)
+        if specs:
+            key_to_col = _asset_col_map(assets)
+            clean = np.where(np.isfinite(ctx.returns_window), ctx.returns_window, 0.0)
+            cov = np.atleast_2d(np.cov(clean, rowvar=False, ddof=1)) * TRADING_DAYS_PER_YEAR
+            cov = np.where(np.isfinite(cov), cov, 0.0)
+            sub = cov[np.ix_([key_to_col[a.key] for a in specs], [key_to_col[a.key] for a in specs])]
+            asset_caps = {a.key: ctx.cfg.max_single_asset_weight for a in specs}
+            sleeve_caps = {
+                s: (bond_sleeve_cap if s == "bond" else ctx.cfg.sleeve_caps.get(s, ctx.cfg.max_single_asset_weight))
+                for s in {a.sleeve for a in specs}
+            }
+            base_w.update(_capped_erc_weights(specs, sub, asset_caps, sleeve_caps, budget=1.0))
+
+        cash_keys = [a.key for a in assets if a.category == "cash"]
+        if cash_keys:
+            used = sum(v for k, v in base_w.items() if k not in cash_keys)
+            base_w[cash_keys[0]] = max(0.0, 1.0 - used)
+
+        ex_vol = _ex_ante_portfolio_vol(base_w, assets, ctx.returns_window, ctx.active_mask)
+        return base_w, ex_vol
+
+    return fn
+
+
+_BASE_STRATEGY_FACTORIES = {
+    "vol_target": lambda full: _base_vol_target_weights,
+    "static_band": _make_static_band_fn,
+    "momentum_rotation": _make_momentum_fn,
+    "risk_parity": _make_risk_parity_fn,
+}
+
+_BASE_STRATEGY_MIN_WARMUP = {
+    # 各 base 策略在 vol_window/ma_slow 之外额外要求的预热交易日
+    "vol_target": 0,
+    "static_band": 0,
+    "momentum_rotation": None,  # 运行期按 min_history_days 解析
+    "risk_parity": 0,
+}
+
+
+@dataclass(frozen=True)
+class StrategyRuntime:
+    """已编译的策略运行时: 生效配置 + base 配权函数 + DCA 参数.
+
+    strategy=None 时 runtime 为 vol_target 直通 (cfg 原样返回, 无 DCA/强制调仓),
+    保证不传 strategy 的默认路径逐位复现现行引擎.
+    """
+
+    plan: StrategyPlan | None
+    cfg: StrategyConfig
+    compute_weights: Callable[[WeightContext], tuple[dict[str, float], float]]
+    min_warmup: int
+    dca_monthly_amount: float | None
+
+
+def resolve_strategy_runtime(
+    strategy: StrategyPlan | None, cfg: StrategyConfig
+) -> StrategyRuntime:
+    """把策略计划编译为运行时 (cfg 覆盖规则: 显式提供的参数覆盖, 未提供沿用 cfg 现值)."""
+    if strategy is None:
+        return StrategyRuntime(
+            plan=None,
+            cfg=cfg,
+            compute_weights=_base_vol_target_weights,
+            min_warmup=0,
+            dca_monthly_amount=None,
+        )
+
+    plan = strategy
+    if plan.base not in STRATEGY_REGISTRY or STRATEGY_REGISTRY[plan.base].kind != "base":
+        raise ValueError(f"策略计划 base {plan.base!r} 不是已注册的 base 策略")
+
+    from dataclasses import replace
+
+    overrides: dict[str, object] = {}
+    full = _strategy_full_params(plan.base, plan.base_params)
+
+    if plan.base == "vol_target":
+        for p_key, cfg_field in _VOL_TARGET_CFG_FIELDS.items():
+            if p_key in plan.base_params:
+                overrides[cfg_field] = full[p_key]
+        for p_key, sleeve in _VOL_TARGET_SLEEVE_PARAM_TO_KEY.items():
+            if p_key in plan.base_params:
+                merged_caps = dict(cfg.sleeve_caps)
+                merged_caps[sleeve] = full[p_key]
+                overrides["sleeve_caps"] = merged_caps
+    else:
+        if cfg.ramp_trading_days > 0:
+            raise ValueError(
+                f"ramp 爬坡为 vol_target 专属参数, 策略 {plan.base} 不支持 (请置 ramp_trading_days=0)"
+            )
+        if plan.base == "static_band":
+            overrides["drift_threshold"] = full["band"]
+            overrides["rebalance_every_n_days"] = EVAL_FREQ_TRADING_DAYS[full["eval_freq"]]
+        elif plan.base == "momentum_rotation":
+            overrides["rebalance_every_n_days"] = EVAL_FREQ_TRADING_DAYS[full["eval_freq"]]
+        elif plan.base == "risk_parity":
+            overrides["vol_window"] = full["cov_window"]
+
+    # overlay 编译: 显式启用的 overlay 覆盖 cfg 开关 (未启用的一律关闭)
+    overlays = plan.overlays
+    if "trend_overlay" in overlays:
+        overrides["enable_trend_filter"] = True
+        trend_full = _strategy_full_params("trend_overlay", plan.overlay_params.get("trend_overlay", {}))
+        for p_key, cfg_field in _TREND_CFG_FIELDS.items():
+            if "trend_overlay" in plan.overlay_params and p_key in plan.overlay_params["trend_overlay"]:
+                overrides[cfg_field] = trend_full[p_key]
+    else:
+        overrides["enable_trend_filter"] = False
+
+    if "circuit_breaker" in overlays:
+        overrides["enable_circuit_breaker"] = True
+        cb_full = _strategy_full_params("circuit_breaker", plan.overlay_params.get("circuit_breaker", {}))
+        for p_key, cfg_field in _CB_CFG_FIELDS.items():
+            if "circuit_breaker" in plan.overlay_params and p_key in plan.overlay_params["circuit_breaker"]:
+                overrides[cfg_field] = cb_full[p_key]
+    else:
+        overrides["enable_circuit_breaker"] = False
+
+    dca_amount: float | None = None
+    if "dca_cashflow" in overlays:
+        dca_full = _strategy_full_params("dca_cashflow", plan.overlay_params.get("dca_cashflow", {}))
+        dca_amount = float(dca_full["monthly_amount"])
+
+    eff_cfg = replace(cfg, **overrides) if overrides else cfg
+    compute_fn = _BASE_STRATEGY_FACTORIES[plan.base](full)
+
+    min_warmup = _BASE_STRATEGY_MIN_WARMUP[plan.base]
+    if min_warmup is None:  # momentum: min_history_days
+        min_warmup = int(full["min_history_days"])
+
+    return StrategyRuntime(
+        plan=plan,
+        cfg=eff_cfg,
+        compute_weights=compute_fn,
+        min_warmup=min_warmup,
+        dca_monthly_amount=dca_amount,
+    )
+
+
+@dataclass(frozen=True)
+class CashflowEvent:
+    """外部现金流注入记录 (DCA 月度追加)."""
+
+    date: date
+    amount: float
+
+
 @dataclass
 class Lot:
     """FIFO 份额批次."""
@@ -362,6 +1273,14 @@ class BacktestResult:
     full_metrics: WindowMetrics
     window_metrics: list[WindowMetrics]
     total_alpha_drift_rmb: float = 0.0
+    # 策略库: 本次回测使用的策略组合 (None = 现行 vol_target 直通)
+    strategy: StrategyPlan | None = None
+    # DCA 外部现金流 (仅 dca_cashflow overlay 启用时非空)
+    external_cashflows: tuple[tuple[date, float], ...] = ()
+    # 剥离外部现金流后的时间加权净值序列 (TWR 口径; 无 DCA 时为 None)
+    twr_nav: np.ndarray | None = None
+    # 资金加权年化内部收益率 (MWR; 无 DCA 时为 None)
+    mwr_annual: float | None = None
 
 
 def build_otc_assets(
@@ -990,6 +1909,46 @@ DEFAULT_STRESS_WINDOWS: tuple[tuple[str, date, date], ...] = (
 )
 
 
+def _solve_mwr_annual(
+    dates: list[date],
+    nav: np.ndarray,
+    initial_capital: float,
+    flows: list[CashflowEvent],
+) -> float:
+    """资金加权年化内部收益率 (MWR): ACT/365 日折现, 二分求解现金流 NPV=0.
+
+    现金流约定: 期初 -initial_capital, 各 DCA 注入日 -amount, 期末 +期末市值.
+    早期为负 / 期末为正的标准符号结构下 NPV 随折现率单调递减, 二分必收敛.
+    """
+    t0 = dates[0]
+    day_off = [(t0 - t0).days]
+    amounts = [-float(initial_capital)]
+    for f in flows:
+        day_off.append((f.date - t0).days)
+        amounts.append(-float(f.amount))
+    day_off.append((dates[-1] - t0).days)
+    amounts.append(float(nav[-1]))
+
+    def npv(rate: float) -> float:
+        return sum(amt / (1.0 + rate) ** (days / 365.0) for days, amt in zip(day_off, amounts, strict=True))
+
+    lo, hi = -0.95, 10.0
+    f_lo = npv(lo)
+    f_hi = npv(hi)
+    if f_lo * f_hi > 0:
+        return 0.0
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        f_mid = npv(mid)
+        if abs(f_mid) < 1e-10:
+            return mid
+        if (f_mid > 0) == (f_lo > 0):
+            lo, f_lo = mid, f_mid
+        else:
+            hi, f_hi = mid, f_mid
+    return 0.5 * (lo + hi)
+
+
 def run_backtest(
     panel: PricePanel,
     assets: tuple[AssetSpec, ...] = DEFAULT_ASSETS,
@@ -998,9 +1957,17 @@ def run_backtest(
     backtest_start: date = date(2017, 1, 1),
     backtest_end: date | None = None,
     stress_windows: tuple[tuple[str, date, date], ...] = DEFAULT_STRESS_WINDOWS,
+    strategy: StrategyPlan | None = None,
 ) -> BacktestResult:
-    """运行全周期含真实场外摩擦的三层风控回测."""
+    """运行全周期含真实场外摩擦的三层风控回测.
+
+    strategy=None (默认) 时逐位复现现行 vol_target 引擎; 传入策略组合时
+    base 配权函数与 overlay 参数经注册表编译, 但摩擦引擎 (T+1/T+2 确认、
+    锁定期拦截、C 类服务费日计提、偏离阈值调仓) 与默认路径完全一致.
+    """
     cfg = cfg or StrategyConfig()
+    runtime = resolve_strategy_runtime(strategy, cfg)
+    cfg = runtime.cfg
     key_to_idx = {a.key: i for i, a in enumerate(assets)}
     spec_by_key = {a.key: a for a in assets}
     cash_key = next(a.key for a in assets if a.category == "cash")
@@ -1014,7 +1981,7 @@ def run_backtest(
     start_idx = next((i for i, d in enumerate(dates) if d >= backtest_start), None)
     if start_idx is None:
         raise ValueError(f"价格面板中找不到 >= {backtest_start} 的交易日")
-    min_warmup = max(cfg.vol_window + 1, cfg.ma_slow)
+    min_warmup = max(cfg.vol_window + 1, cfg.ma_slow, runtime.min_warmup)
     if start_idx < min_warmup:
         raise ValueError(
             f"预热交易日不足: start_idx={start_idx} < 所需 {min_warmup} (请从更早日期拉取数据)"
@@ -1078,6 +2045,14 @@ def run_backtest(
     total_turnover_sell = 0.0
     port_daily_rets: list[float] = []
 
+    # 策略库运行期状态: base 策略跨评估日持久状态 + DCA 外部现金流
+    strategy_state: dict = {}
+    external_flows: list[CashflowEvent] = []
+    flow_today = np.zeros(n_bt, dtype=np.float64)  # 当日外部注入金额 (TWR 剥离用)
+    dca_amount = runtime.dca_monthly_amount
+    # 剥离外部现金流后的业绩净值 (无 DCA 时与市值净值恒等, 保持现行口径)
+    perf_nav_prev: float | None = None
+
     def _holding_value(asset_key: str, t_idx: int) -> float:
         sh = _total_shares(lots[asset_key])
         if sh <= 1e-12:
@@ -1114,6 +2089,12 @@ def run_backtest(
 
     for step, t in enumerate(range(start_idx, end_idx + 1)):
         today = dates[t]
+
+        # ---- 0. DCA 月度现金流追加 (每月首个交易日注入自由现金, 当日扫入短债池) ----
+        if dca_amount is not None and step > 0 and dates[t].month != dates[t - 1].month:
+            free_cash += dca_amount
+            external_flows.append(CashflowEvent(date=today, amount=dca_amount))
+            flow_today[step] = dca_amount
 
         # ---- 1. 按自然日计提 C 类销售服务费 & (可选)超额漂移假设 ----
         if step > 0:
@@ -1231,13 +2212,23 @@ def run_backtest(
 
         # ---- 3. 收盘市值与回撤统计 ----
         nav_now = _portfolio_nav(t)
+        flow_amt = float(flow_today[step])
         if step > 0 and out_nav[step - 1] > 0:
-            port_daily_rets.append(nav_now / out_nav[step - 1] - 1.0)
-        true_peak_nav = max(true_peak_nav, nav_now)
-        cb_ref_peak = max(cb_ref_peak, nav_now)
+            # 剔除当日外部注入后的业绩日收益 (无 DCA 时 flow=0, 与原口径逐位一致)
+            port_daily_rets.append((nav_now - flow_amt) / out_nav[step - 1] - 1.0)
+        # 业绩净值: 无 DCA 时恒等于市值净值 (逐位复现); 有 DCA 时为 TWR 指数
+        if dca_amount is None:
+            perf_nav_now = nav_now
+        elif step > 0 and out_nav[step - 1] > 0:
+            perf_nav_now = perf_nav_prev * (nav_now - flow_amt) / out_nav[step - 1]
+        else:
+            perf_nav_now = nav_now
+        perf_nav_prev = perf_nav_now
+        true_peak_nav = max(true_peak_nav, perf_nav_now)
+        cb_ref_peak = max(cb_ref_peak, perf_nav_now)
 
-        true_dd = nav_now / true_peak_nav - 1.0
-        cb_dd = nav_now / cb_ref_peak - 1.0
+        true_dd = perf_nav_now / true_peak_nav - 1.0
+        cb_dd = perf_nav_now / cb_ref_peak - 1.0
 
         port_vol_20d: float | None = None
         if len(port_daily_rets) >= cfg.cb_recover_vol_window:
@@ -1267,16 +2258,16 @@ def run_backtest(
         cb_just_triggered = False
         if cfg.enable_circuit_breaker:
             if cb_active:
-                cb_trough_nav = min(cb_trough_nav, nav_now)
+                cb_trough_nav = min(cb_trough_nav, perf_nav_now)
                 if cb_stage > 0:
-                    cb_recovery_peak = max(cb_recovery_peak, nav_now)
+                    cb_recovery_peak = max(cb_recovery_peak, perf_nav_now)
 
             if not cb_active and cb_dd <= cfg.cb_drawdown_trigger:
                 cb_active = True
                 cb_stage = 0
                 cb_mult = cfg.cb_cut_multiplier
-                cb_trough_nav = nav_now
-                cb_recovery_peak = nav_now
+                cb_trough_nav = perf_nav_now
+                cb_recovery_peak = perf_nav_now
                 last_cb_change_idx = t
                 cb_changed_today = True
                 cb_just_triggered = True
@@ -1294,15 +2285,15 @@ def run_backtest(
                 cb_active
                 and cb_stage > 0
                 and (
-                    (nav_now / cb_recovery_peak - 1.0 <= cfg.cb_drawdown_trigger)
-                    or (nav_now < cb_trough_nav * 0.995)
+                    (perf_nav_now / cb_recovery_peak - 1.0 <= cfg.cb_drawdown_trigger)
+                    or (perf_nav_now < cb_trough_nav * 0.995)
                 )
             ):
                 # 恢复途中遭遇新一轮 -6% 回撤或击穿前低 -> 重回减半档
                 cb_stage = 0
                 cb_mult = cfg.cb_cut_multiplier
-                cb_trough_nav = min(cb_trough_nav, nav_now)
-                cb_recovery_peak = nav_now
+                cb_trough_nav = min(cb_trough_nav, perf_nav_now)
+                cb_recovery_peak = perf_nav_now
                 last_cb_change_idx = t
                 cb_changed_today = True
                 cb_just_triggered = True
@@ -1326,7 +2317,7 @@ def run_backtest(
                 )
                 if vol_ok and trend_ok and cb_stage < len(cfg.cb_recover_steps):
                     if cb_stage == 0:
-                        cb_recovery_peak = nav_now
+                        cb_recovery_peak = perf_nav_now
                     cb_mult = cfg.cb_recover_steps[cb_stage]
                     cb_stage += 1
                     last_cb_change_idx = t
@@ -1377,8 +2368,21 @@ def run_backtest(
                     newly_active_sleeves.add(a.sleeve)
 
         ret_win = daily_rets_all[t - cfg.vol_window + 1 : t + 1]
-        base_w, ex_vol = compute_layer1_target_weights(ret_win, assets, eff_cfg, active_mask=active_mask)
+        base_w, ex_vol = runtime.compute_weights(
+            WeightContext(
+                panel=panel,
+                assets=assets,
+                cfg=eff_cfg,
+                t=t,
+                step=step,
+                active_mask=active_mask,
+                returns_window=ret_win,
+                state=strategy_state,
+            )
+        )
         out_ex_ante_vol[step] = ex_vol
+        # base 策略可标记强制调仓键 (如 momentum 持有集成员变动), 不受偏离阈值约束
+        force_trade_keys = strategy_state.pop("force_trade_keys", set())
 
         target_w: dict[str, float] = {}
         for a in assets:
@@ -1439,6 +2443,7 @@ def run_backtest(
                 or is_ramp_milestone
                 or (cb_changed_today and a.category == "risk")
                 or tier_changed
+                or a.key in force_trade_keys
                 or abs(drift) >= cfg.drift_threshold
             )
             if not should_trade:
@@ -1542,6 +2547,21 @@ def run_backtest(
                 )
 
     # ---- 5. 汇总绩效与风控指标 ----
+    # DCA (含外部现金流) 时: NAV 口径双列 -- 市值净值 + 剥离注入的 TWR 业绩净值 + MWR 年化
+    twr_nav_out: np.ndarray | None = None
+    mwr_annual_out: float | None = None
+    if external_flows:
+        twr_nav_out = np.zeros(n_bt, dtype=np.float64)
+        twr_nav_out[0] = out_nav[0]
+        for i in range(1, n_bt):
+            if out_nav[i - 1] > 0:
+                twr_nav_out[i] = twr_nav_out[i - 1] * (out_nav[i] - flow_today[i]) / out_nav[i - 1]
+            else:
+                twr_nav_out[i] = twr_nav_out[i - 1]
+        mwr_annual_out = _solve_mwr_annual(
+            out_dates, out_nav, cfg.initial_capital, external_flows
+        )
+
     full_metrics = compute_window_metrics(
         f"全周期 ({out_dates[0].year}-{out_dates[-1].year})",
         out_dates,
@@ -1583,6 +2603,10 @@ def run_backtest(
         full_metrics=full_metrics,
         window_metrics=w_metrics,
         total_alpha_drift_rmb=total_alpha_drift_rmb,
+        strategy=strategy,
+        external_cashflows=tuple((f.date, f.amount) for f in external_flows),
+        twr_nav=twr_nav_out,
+        mwr_annual=mwr_annual_out,
     )
 
 

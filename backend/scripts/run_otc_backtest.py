@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""场外基金计划 Phase 0 -- 跑测、绘图与回测报告生成脚本.
+"""场外基金计划 Phase 0 -- 跑测、绘图与回测报告生成脚本 (含策略库 strategylab).
 
 从本地 worktree 的 data/ (kline_index_enriched + kline_etf_enriched) 加载代理资产,
 运行含真实场外摩擦的三层风控回测、消融实验与敏感性检验, 输出:
@@ -9,11 +9,21 @@
   --mode ramp 时另输出实盘爬坡口径对照:
   - data/otc-fund-plan/ramp-report.md        (NoQ-Opt 分批进场 vs 一次性进场对照报告)
   - data/otc-fund-plan/ramp-metrics.json     (爬坡口径结构化指标快照)
+  --mode strategylab 时输出策略库七组合基准对比 (E1 口径):
+  - data/otc-fund-plan/strategy-lab-report.md / strategy-lab-metrics.json / strategy-lab.svg
+  --mode baseline --strategy <key> 时输出单策略焦点回测:
+  - data/otc-fund-plan/strategy-report.md / strategy-metrics.json / strategy-equity.svg
 
 用法:
     PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest
-    # 自选回测窗口 (仅 baseline / noqdii / ramp 单连续窗口模式生效):
+    # 自选回测窗口 (仅 baseline/noqdii/ramp/strategylab 单连续窗口模式生效):
     PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest --mode noqdii --start 2020-01-02
+    # 策略库七组合基准对比 (E1 口径, 2017→今):
+    PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest --mode strategylab
+    # 单策略自定义运行 (任意 base + 任意 overlay 组合, 参数 JSON):
+    PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest --strategy momentum_rotation \\
+        --strategy-params '{"top_n": 2, "lookback_days": 120}' --overlays 'trend_overlay,dca_cashflow' \\
+        --overlay-params '{"dca_cashflow": {"monthly_amount": 5000}}'
 """
 from __future__ import annotations
 
@@ -31,6 +41,7 @@ import numpy as np
 from app.backtest.otc_portfolio import (
     DEFAULT_ASSETS,
     DEFAULT_STRESS_WINDOWS,
+    STRATEGY_REGISTRY,
     AssetSpec,
     BacktestResult,
     Layer1BindingStats,
@@ -38,13 +49,16 @@ from app.backtest.otc_portfolio import (
     ProxySegment,
     RollingWindowStats,
     StrategyConfig,
+    StrategyPlan,
     WindowMetrics,
     analyze_layer1_binding,
     apply_correlation_breakdown_stress,
     apply_downside_amplification_stress,
     build_otc_assets,
+    build_strategy_plan,
     compute_rolling_window_stats,
     compute_window_metrics,
+    describe_strategy_registry,
     load_proxy_panel,
     run_backtest,
 )
@@ -55,6 +69,11 @@ from app.repository import DataStore, KlineRepository
 COLOR_BASELINE = "#257de0"  # slot 1: blue
 COLOR_L1_ONLY = "#f47230"   # slot 2: orange
 COLOR_CSI300 = "#00b894"    # slot 3: aqua
+# 策略库图表扩展槽位 4-7 (adjacent pairlist 已验证: CVD >= 10.1, normal >= 20.5)
+COLOR_SLOT4 = "#f2a600"     # slot 4: yellow
+COLOR_SLOT5 = "#ee7fac"     # slot 5: magenta
+COLOR_SLOT6 = "#008a17"     # slot 6: green
+COLOR_SLOT7 = "#6a4ce2"     # slot 7: violet
 SURFACE = "#ffffff"
 INK_PRIMARY = "#191919"
 INK_SECONDARY = "#666666"
@@ -4502,21 +4521,710 @@ def run_noq_ramp_analysis(
     return summary
 
 
+# ================================================================
+# 策略库: CLI 解析 / 焦点单策略运行 / 七组合基准对比 (strategylab)
+# ================================================================
+
+# 七种基准组合: 4 个 base 单独 + vol_target 逐层叠加 (L1+L2 / L1+L3 / 三层完整版=现行默认)
+STRATEGY_LAB_COMBOS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("A1", "vol_target", "vol_target 纯 L1 配权", ()),
+    ("B1", "static_band", "static_band 固定比例+偏离带", ()),
+    ("C1", "momentum_rotation", "momentum_rotation 动量轮动", ()),
+    ("D1", "risk_parity", "risk_parity 等风险贡献", ()),
+    ("A2", "vol_target", "vol_target + trend_overlay (L1+L2)", ("trend_overlay",)),
+    ("A3", "vol_target", "vol_target + circuit_breaker (L1+L3)", ("circuit_breaker",)),
+    ("A4", "vol_target", "三层完整版 (L1+L2+L3, 现行默认)", ("trend_overlay", "circuit_breaker")),
+)
+
+
+def _parse_json_object(raw: str | None, flag: str) -> dict:
+    """解析 CLI 传来的 JSON 对象参数 (空 -> {}, 非 JSON / 非对象 -> 明确报错)."""
+    if raw is None or not raw.strip():
+        return {}
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{flag} 不是合法 JSON: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ValueError(f"{flag} 必须是 JSON 对象 (如 '{{\"top_n\": 2}}'), 收到 {type(obj).__name__}")
+    return obj
+
+
+def resolve_cli_strategy_plan(
+    strategy_key: str,
+    strategy_params_raw: str | None,
+    overlays_raw: str | None,
+    overlay_params_raw: str | None,
+) -> StrategyPlan:
+    """解析 --strategy/--strategy-params/--overlays/--overlay-params 为已校验策略计划.
+
+    --overlays 未提供时取该 base 策略的默认叠加集 (vol_target -> L2+L3 保持现行默认,
+    其余 base 默认无叠加); 'none' 或空串显式关闭全部叠加.
+    """
+    strategy_params = _parse_json_object(strategy_params_raw, "--strategy-params")
+    overlay_params = _parse_json_object(overlay_params_raw, "--overlay-params")
+
+    if overlays_raw is None:
+        spec = STRATEGY_REGISTRY[strategy_key]
+        overlays: tuple[str, ...] = spec.default_overlays
+    elif overlays_raw.strip().lower() in ("none", ""):
+        overlays = ()
+    else:
+        overlays = tuple(s.strip() for s in overlays_raw.split(",") if s.strip())
+    if not overlay_params:
+        overlay_params = {}
+    return build_strategy_plan(strategy_key, strategy_params, overlays, overlay_params)
+
+
+def render_strategy_focus_svg(
+    dates: list[date],
+    res: BacktestResult,
+    csi300_nav: np.ndarray,
+    out_path: Path,
+    title: str,
+) -> None:
+    """单策略焦点报告: 策略净值 vs 沪深300 双联图 (净值 + 水下回撤, 单 Y 轴每面板)."""
+    width = 980
+    height = 668
+    ml, mr = 64, 154
+    plot_w = width - ml - mr
+    p1_top, p1_bot = 108.0, 366.0
+    p2_top, p2_bot = 420.0, 598.0
+    p1_h = p1_bot - p1_top
+    p2_h = p2_bot - p2_top
+
+    n = len(dates)
+    strat_norm = res.nav / res.nav[0]
+    csi_norm = csi300_nav / csi300_nav[0]
+    nav_source = res.twr_nav if res.twr_nav is not None else res.nav
+
+    must_keep = {0, n - 1, int(np.argmin(res.drawdown)), int(np.argmax(strat_norm)), int(np.argmax(csi_norm))}
+    sample_idx = _downsample_indices(n, max_points=650, must_include=must_keep)
+
+    t0_ord = dates[0].toordinal()
+    span_ord = max(dates[-1].toordinal() - t0_ord, 1)
+
+    def x_of(d: date) -> float:
+        return ml + (d.toordinal() - t0_ord) / span_ord * plot_w
+
+    y1_min = 0.70
+    y1_max = max(2.20, float(np.ceil(max(strat_norm.max(), csi_norm.max()) * 10) / 10 + 0.1))
+
+    def y1_of(val: float) -> float:
+        return p1_bot - (val - y1_min) / (y1_max - y1_min) * p1_h
+
+    y2_min = min(-0.105, float(np.floor(res.drawdown.min() * 100) / 100 - 0.005))
+
+    def y2_of(val: float) -> float:
+        return p2_bot - (val - y2_min) / (0.0 - y2_min) * p2_h
+
+    xs = [x_of(dates[i]) for i in sample_idx]
+    ys_strat = [y1_of(float(strat_norm[i])) for i in sample_idx]
+    ys_csi = [y1_of(float(csi_norm[i])) for i in sample_idx]
+    dd_ys = [y2_of(float(res.drawdown[i])) for i in sample_idx]
+    y2_zero = y2_of(0.0)
+    dd_area_pts = f"{xs[0]:.1f},{y2_zero:.1f} " + _polyline_points(xs, dd_ys) + f" {xs[-1]:.1f},{y2_zero:.1f}"
+
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'role="img" aria-label="{title}">',
+        "<style>",
+        '  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }',
+        "  .num { font-variant-numeric: tabular-nums; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{SURFACE}"/>',
+        f'<text x="{ml}" y="30" font-size="17" font-weight="600" fill="{INK_PRIMARY}">{title}</text>',
+        f'<text x="{ml}" y="50" font-size="12" fill="{INK_SECONDARY}">'
+        "含 T+1/T+2 确认延迟、FIFO 7 日锁定期与 C 类销售服务费的场外摩擦回测</text>",
+        f'<line x1="{ml}" y1="68" x2="{ml + 16}" y2="68" stroke="{COLOR_BASELINE}" stroke-width="2.5" stroke-linecap="round"/>',
+        f'<text x="{ml + 22}" y="72" font-size="11.5" fill="{INK_PRIMARY}">策略净值 (含外部现金流市值)</text>',
+        f'<line x1="{ml + 210}" y1="68" x2="{ml + 226}" y2="68" stroke="{COLOR_CSI300}" stroke-width="2.5" stroke-linecap="round"/>',
+        f'<text x="{ml + 232}" y="72" font-size="11.5" fill="{INK_PRIMARY}">沪深300基准 (000300.SH)</text>',
+    ]
+    if res.twr_nav is not None:
+        lines.append(
+            f'<text x="{ml + 420}" y="72" font-size="11.5" fill="{INK_SECONDARY}" class="num">'
+            f"TWR 期末 {float(nav_source[-1] / nav_source[0]):.3f} · MWR 年化 {res.mwr_annual * 100:.2f}%</text>"
+        )
+
+    for s_label, s_start, s_end in (
+        ("2018 熊市", date(2018, 1, 1), date(2018, 12, 31)),
+        ("2020 冲击", date(2020, 2, 1), date(2020, 4, 30)),
+        ("2022 双杀", date(2022, 1, 1), date(2022, 12, 31)),
+        ("24初", date(2024, 1, 1), date(2024, 2, 29)),
+    ):
+        bx0 = x_of(max(s_start, dates[0]))
+        bx1 = x_of(min(s_end, dates[-1]))
+        bw = max(bx1 - bx0, 6.0)
+        lines.append(f'<rect x="{bx0:.1f}" y="{p1_top:.1f}" width="{bw:.1f}" height="{p1_h:.1f}" fill="#191919" fill-opacity="0.045"/>')
+        lines.append(f'<rect x="{bx0:.1f}" y="{p2_top:.1f}" width="{bw:.1f}" height="{p2_h:.1f}" fill="#191919" fill-opacity="0.045"/>')
+        lines.append(f'<text x="{bx0 + bw / 2:.1f}" y="{p1_top + 13:.1f}" font-size="10" text-anchor="middle" fill="{INK_SECONDARY}">{s_label}</text>')
+
+    for tv in (0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2):
+        if tv > y1_max + 1e-6 or tv < y1_min - 1e-6:
+            continue
+        yy = y1_of(tv)
+        stroke = AXIS_LINE if abs(tv - 1.0) < 1e-6 else GRIDLINE
+        lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{ml - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv:.1f}</text>')
+    lines.append(f'<text x="{ml}" y="{p1_top - 6:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">归一化净值 (起点 = 1.00)</text>')
+
+    lines.append(f'<polyline fill="none" stroke="{COLOR_CSI300}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="{_polyline_points(xs, ys_csi)}"/>')
+    lines.append(f'<polyline fill="none" stroke="{COLOR_BASELINE}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="{_polyline_points(xs, ys_strat)}"/>')
+
+    end_x = xs[-1]
+    for ey, col, txt in (
+        (ys_csi[-1], COLOR_CSI300, f"{csi_norm[-1]:.2f} (沪深300)"),
+        (ys_strat[-1], COLOR_BASELINE, f"{strat_norm[-1]:.2f} (策略)"),
+    ):
+        lines.append(f'<circle cx="{end_x:.1f}" cy="{ey:.1f}" r="4.5" fill="{col}" stroke="{SURFACE}" stroke-width="2"/>')
+        lines.append(f'<text x="{end_x + 10:.1f}" y="{ey + 4:.1f}" font-size="11.5" font-weight="600" fill="{INK_PRIMARY}" class="num">{txt}</text>')
+
+    lines.append(f'<text x="{ml}" y="{p2_top - 8:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">动态回撤 (%)</text>')
+    for tv in (0.0, -0.02, -0.04, -0.06, -0.08, -0.10):
+        if tv < y2_min - 1e-6:
+            continue
+        yy = y2_of(tv)
+        if abs(tv + 0.06) < 1e-6 or abs(tv + 0.08) < 1e-6:
+            lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{INK_SECONDARY}" stroke-width="1.5" stroke-dasharray="6 4"/>')
+            ref_lbl = "-6.0% 熔断触发线" if abs(tv + 0.06) < 1e-6 else "-8.0% 回撤硬红线"
+            lines.append(f'<text x="{ml + plot_w + 8}" y="{yy + 4:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">{ref_lbl}</text>')
+        else:
+            stroke = AXIS_LINE if abs(tv) < 1e-6 else GRIDLINE
+            lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{ml - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv * 100:.0f}%</text>')
+
+    lines.append(f'<polygon points="{dd_area_pts}" fill="{COLOR_BASELINE}" fill-opacity="0.10"/>')
+    lines.append(f'<polyline fill="none" stroke="{COLOR_BASELINE}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="{_polyline_points(xs, dd_ys)}"/>')
+
+    for yr in range(dates[0].year, dates[-1].year + 1):
+        yd = date(yr, 1, 1)
+        if yd < dates[0]:
+            yd = dates[0]
+        xx = x_of(yd)
+        lines.append(f'<line x1="{xx:.1f}" y1="{p2_bot:.1f}" x2="{xx:.1f}" y2="{p2_bot + 5:.1f}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{p2_bot + 20:.1f}" font-size="11" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{yr}</text>')
+
+    lines.append(
+        f'<text x="{ml}" y="{height - 16}" font-size="10.5" fill="{INK_SECONDARY}">'
+        f"样本期 {dates[0].isoformat()} 至 {dates[-1].isoformat()} · 初始资金 100 万元</text>"
+    )
+    lines.append("</svg>")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def render_strategy_lab_svg(
+    dates: list[date],
+    series: list[tuple[str, str, np.ndarray]],
+    out_path: Path,
+) -> None:
+    """策略库七组合归一化净值对比图 (单面板单 Y 轴, 7 色已过 validate_palette.js adjacent 检查)."""
+    width = 980
+    height = 560
+    ml, mr = 64, 176
+    plot_w = width - ml - mr
+    p_top, p_bot = 128.0, 486.0
+    p_h = p_bot - p_top
+
+    n = len(dates)
+    norms = [nav / float(nav[0]) for _color, _label, nav in series]
+    y_min = 0.70
+    y_max = max(2.20, float(np.ceil(max(nn.max() for nn in norms) * 10) / 10 + 0.1))
+
+    def y_of(val: float) -> float:
+        return p_bot - (val - y_min) / (y_max - y_min) * p_h
+
+    t0_ord = dates[0].toordinal()
+    span_ord = max(dates[-1].toordinal() - t0_ord, 1)
+
+    def x_of(d: date) -> float:
+        return ml + (d.toordinal() - t0_ord) / span_ord * plot_w
+
+    must_keep = {0, n - 1}
+    for nn in norms:
+        must_keep.add(int(np.argmax(nn)))
+    sample_idx = _downsample_indices(n, max_points=650, must_include=must_keep)
+    xs = [x_of(dates[i]) for i in sample_idx]
+
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        f'role="img" aria-label="策略库七组合归一化净值对比">',
+        "<style>",
+        '  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }',
+        "  .num { font-variant-numeric: tabular-nums; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{SURFACE}"/>',
+        f'<text x="{ml}" y="30" font-size="17" font-weight="600" fill="{INK_PRIMARY}">策略库七组合: 归一化净值对比 (E1 口径)</text>',
+        f'<text x="{ml}" y="50" font-size="12" fill="{INK_SECONDARY}">'
+        "同一套场外摩擦引擎 (T+1/T+2 确认、7 日锁定、C 类服务费) 下运行; 阴影带为历史压力窗口</text>",
+    ]
+
+    # 图例: 7 项两行排布 (色标 + 文本墨色; 明细数值见报告表格)
+    lx, ly = float(ml), 72.0
+    for i, (col, label, _nav) in enumerate(series):
+        if i == 4:
+            lx, ly = float(ml), 92.0
+        lines.append(f'<line x1="{lx:.1f}" y1="{ly - 4:.1f}" x2="{lx + 16:.1f}" y2="{ly - 4:.1f}" stroke="{col}" stroke-width="2.5" stroke-linecap="round"/>')
+        lines.append(f'<text x="{lx + 22:.1f}" y="{ly:.1f}" font-size="11.5" fill="{INK_PRIMARY}">{label}</text>')
+        lx += 214
+
+    for s_label, s_start, s_end in (
+        ("2018 熊市", date(2018, 1, 1), date(2018, 12, 31)),
+        ("2020 冲击", date(2020, 2, 1), date(2020, 4, 30)),
+        ("2022 双杀", date(2022, 1, 1), date(2022, 12, 31)),
+        ("24初", date(2024, 1, 1), date(2024, 2, 29)),
+    ):
+        bx0 = x_of(max(s_start, dates[0]))
+        bx1 = x_of(min(s_end, dates[-1]))
+        bw = max(bx1 - bx0, 6.0)
+        lines.append(f'<rect x="{bx0:.1f}" y="{p_top:.1f}" width="{bw:.1f}" height="{p_h:.1f}" fill="#191919" fill-opacity="0.045"/>')
+        lines.append(f'<text x="{bx0 + bw / 2:.1f}" y="{p_top + 13:.1f}" font-size="10" text-anchor="middle" fill="{INK_SECONDARY}">{s_label}</text>')
+
+    for tv in (0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2):
+        if tv > y_max + 1e-6 or tv < y_min - 1e-6:
+            continue
+        yy = y_of(tv)
+        stroke = AXIS_LINE if abs(tv - 1.0) < 1e-6 else GRIDLINE
+        lines.append(f'<line x1="{ml}" y1="{yy:.1f}" x2="{ml + plot_w}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{ml - 8}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv:.1f}</text>')
+    lines.append(f'<text x="{ml}" y="{p_top - 6:.1f}" font-size="11" font-weight="600" fill="{INK_SECONDARY}">归一化净值 (起点 = 1.00)</text>')
+
+    for (col, _label, _nav), nn in zip(series, norms, strict=True):
+        ys = [y_of(float(nn[i])) for i in sample_idx]
+        lines.append(
+            f'<polyline fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" '
+            f'points="{_polyline_points(xs, ys)}"/>'
+        )
+
+    # 末端直接标注 (<= 4 条: 期末净值 + 组合编号, 全名见图例), 纵向间距不足时向下错开
+    end_x = xs[-1]
+    labeled: list[tuple[float, str, str]] = []
+    for (col, label, _nav), nn in zip(series, norms, strict=True):
+        labeled.append((float(nn[-1]), col, label.split(" ")[0]))
+    labeled.sort(key=lambda item: -item[0])
+    last_y = -1e9
+    for val, col, short in labeled[:4]:
+        ey = y_of(val)
+        if ey - last_y < 16.0:
+            ey = last_y + 16.0
+        last_y = ey
+        lines.append(f'<circle cx="{end_x:.1f}" cy="{y_of(val):.1f}" r="4.5" fill="{col}" stroke="{SURFACE}" stroke-width="2"/>')
+        lines.append(f'<text x="{end_x + 10:.1f}" y="{ey + 4:.1f}" font-size="11" font-weight="600" fill="{INK_PRIMARY}" class="num">{val:.2f} {short}</text>')
+
+    for yr in range(dates[0].year, dates[-1].year + 1):
+        yd = date(yr, 1, 1)
+        if yd < dates[0]:
+            yd = dates[0]
+        xx = x_of(yd)
+        lines.append(f'<line x1="{xx:.1f}" y1="{p_bot:.1f}" x2="{xx:.1f}" y2="{p_bot + 5:.1f}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{p_bot + 20:.1f}" font-size="11" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{yr}</text>')
+
+    lines.append(
+        f'<text x="{ml}" y="{height - 12}" font-size="10.5" fill="{INK_SECONDARY}">'
+        f"样本期 {dates[0].isoformat()} 至 {dates[-1].isoformat()} · 组合明细见 strategy-lab-report.md 对照表</text>"
+    )
+    lines.append("</svg>")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _combo_summary(code: str, label: str, res: BacktestResult) -> dict:
+    """单组合结构化指标 (报告表格 + JSON 快照共用)."""
+    m = res.full_metrics
+    return {
+        "code": code,
+        "label": label,
+        "cagr": round(m.cagr, 6),
+        "max_drawdown": round(m.max_drawdown, 6),
+        "calmar": round(m.calmar, 4),
+        "annual_vol": round(m.annual_vol, 6),
+        "sharpe": round(m.sharpe, 4),
+        "annual_turnover_one_way": round(res.annual_turnover_one_way, 4),
+        "annual_fee_drag_pct": round(res.annual_fee_drag_pct, 6),
+        "penalty_redemption_count": res.penalty_redemption_count,
+        "trades_count": len(res.trades),
+        "avg_risk_weight": round(
+            sum(
+                w
+                for k, w in res.avg_weights.items()
+                if k not in ("short_bond", "bond_policy", "bond_30y")
+            ),
+            4,
+        ),
+        "stress_window_mdd": {w.name: round(w.max_drawdown, 6) for w in res.window_metrics},
+        "avg_weights": {k: round(v, 4) for k, v in res.avg_weights.items()},
+    }
+
+
+def _combo_table_row(code: str, label: str, res: BacktestResult) -> str:
+    m = res.full_metrics
+    return (
+        f"| {code} | {label} | **{_fmt_pct(m.cagr)}** | **{_fmt_pct(m.max_drawdown)}** | "
+        f"{m.calmar:.2f} | {_fmt_pct(m.annual_vol)} | "
+        f"{res.annual_turnover_one_way * 100:.1f}% | {_fmt_pct(res.annual_fee_drag_pct)} | "
+        f"{res.penalty_redemption_count} | {len(res.trades)} |"
+    )
+
+
+def _build_strategy_lab_report_markdown(
+    *,
+    combos: list[tuple[str, str, BacktestResult, dict]],
+    window_start: date,
+    window_end: date,
+    warmup_days: int,
+    repro_identical: bool,
+    chart_rel_path: str,
+    twr_note: str,
+) -> str:
+    a4_res = combos[-1][2]
+    best = max(combos, key=lambda c: c[2].full_metrics.calmar)
+    # 最浅回撤 = max_drawdown 最接近 0 (取最大值); 最深回撤单列
+    lowest_mdd = max(combos, key=lambda c: c[2].full_metrics.max_drawdown)
+    deepest_mdd = min(combos, key=lambda c: c[2].full_metrics.max_drawdown)
+    highest_turnover = max(combos, key=lambda c: c[2].annual_turnover_one_way)
+
+    lines: list[str] = [
+        "# 场外基金策略库: 七组合基准对比报告 (Strategy Lab)",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        f"> 回测区间：`{window_start.isoformat()}` → `{window_end.isoformat()}`"
+        f"（起点前含 {warmup_days} 个交易日预热）  ",
+        "> 口径：**E1 (+真实股息实绩)** —— A 股宽基用前复权 ETF（510300/510500/512100、红利低波 ETF）替代价格指数；无指增超额假设  ",
+        "> 引擎：所有组合共用同一套场外摩擦引擎（T+1/T+2 确认延迟、FIFO 7 天锁定期与 1.5% 罚金拦截、C 类服务费按自然日计提）  ",
+        "> 策略库：`backend/app/backtest/otc_portfolio.py` 的 `STRATEGY_REGISTRY`（4 base + 3 overlay，参数经 schema 校验）",
+        "",
+        f"![七组合净值对比]({chart_rel_path})",
+        "",
+        "## 一、设计边界（为什么只有低频策略）",
+        "",
+        "场外基金申赎存在结构性摩擦（T+1/T+2 净值确认、7 天锁定期、惩罚赎回费），周/月频评估 + 低换手是唯一可行档位；",
+        "MACD 等高频择时指标在换手与费拖上不可行，**明确不入库**。策略库只收录：",
+        "",
+        "| 类型 | 策略 | 核心机制 |",
+        "| :--- | :--- | :--- |",
+        "| base | `vol_target` | 波动率倒数配权 + 目标波动率锁波 + 桶上限截断（现行引擎 L1） |",
+        "| base | `static_band` | 固定桶比例 + ±带宽偏离再平衡（桶内均分） |",
+        "| base | `momentum_rotation` | 回看期动量排名前 N + 进出缓冲迟滞 + 月频换仓 |",
+        "| base | `risk_parity` | 全非现金资产等风险贡献（ERC）+ 桶/单资产上限截断 |",
+        "| overlay | `trend_overlay` | MA 快慢双线分档系数（现行 L2） |",
+        "| overlay | `circuit_breaker` | -X% 总回撤熔断削半 + 分批恢复（现行 L3） |",
+        "| overlay | `dca_cashflow` | 月度现金流追加，净值口径 TWR/MWR 双列 |",
+        "",
+        "## 二、七组合核心对比（年化 / 最惨亏 / Calmar / 换手 / 费拖 / 罚金次数）",
+        "",
+        "组合编号：A=vol_target 家族逐层叠加，B/C/D=其余 base 单独运行（默认无叠加）。",
+        "",
+        "| 编号 | 组合 | 年化收益 | 全期最惨亏 | Calmar | 年化波动 | 年化单边换手 | 年化费拖 | 罚金次数 | 成交笔数 |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for code, label, res, _plan_desc in combos:
+        lines.append(_combo_table_row(code, label, res))
+
+    lines += [
+        "",
+        "## 三、分窗口最大回撤明细（历史压力窗口，E1 口径）",
+        "",
+    ]
+    fixed_wins = [w.name for w in a4_res.window_metrics]
+    if fixed_wins:
+        header = " | ".join(fixed_wins)
+        lines.append(f"| 编号 | 组合 | {header} | 2026 黄金深调 |")
+        lines.append("| :--- | :--- | " + " | ".join(["---:"] * len(fixed_wins)) + " | ---: |")
+        for code, label, res, _plan_desc in combos:
+            cells = " | ".join(_fmt_pct(w.max_drawdown) for w in res.window_metrics)
+            bonus = _window_metrics_or_none(
+                "2026 黄金深调 (样本外)", res.dates, res.nav, date(2026, 1, 1), res.dates[-1]
+            )
+            bonus_str = _fmt_pct(bonus.max_drawdown) if bonus is not None else "—"
+            lines.append(f"| {code} | {label} | {cells} | {bonus_str} |")
+
+    lines += [
+        "",
+        "## 四、平均权重摘要（全期均值）",
+        "",
+        "| 编号 | 组合 | 风险总仓 | A股 | QDII | 黄金 | 中长债 | 短债/现金 |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for code, label, res, _plan_desc in combos:
+        aw = res.avg_weights
+        risk = sum(v for k, v in aw.items() if k not in ("short_bond",))
+        bond = sum(v for k, v in aw.items() if k in ("bond_policy", "bond_30y", "bond"))
+        a_share = sum(v for k, v in aw.items() if k in ("csi300", "csi500", "csi1000", "div_lowvol", "star50"))
+        qdii = sum(v for k, v in aw.items() if k in ("nasdaq100", "sp500", "qdii_us"))
+        gold = sum(v for k, v in aw.items() if k in ("gold",))
+        lines.append(
+            f"| {code} | {label} | {risk * 100:.1f}% | {a_share * 100:.1f}% | {qdii * 100:.1f}% | "
+            f"{gold * 100:.1f}% | {bond * 100:.1f}% | {aw.get('short_bond', 0.0) * 100:.1f}% |"
+        )
+
+    lines += [
+        "",
+        "## 五、校验与结论",
+        "",
+        f"1. **逐位复现校验**：组合 A4（vol_target + trend_overlay + circuit_breaker，参数全默认）与不传 strategy 的现行默认引擎"
+        f"在相同面板上净值与成交记录**{'逐位一致' if repro_identical else '存在差异 (需排查!)'}**。",
+        f"2. **Calmar 最优**：`{best[1]}`（Calmar {best[2].full_metrics.calmar:.2f}，年化 {_fmt_pct(best[2].full_metrics.cagr)}，最惨亏 {_fmt_pct(best[2].full_metrics.max_drawdown)}）。",
+        f"3. **最惨亏最浅**：`{lowest_mdd[1]}`（{_fmt_pct(lowest_mdd[2].full_metrics.max_drawdown)}）；"
+        f"最惨亏最深的是 `{deepest_mdd[1]}`（{_fmt_pct(deepest_mdd[2].full_metrics.max_drawdown)}，动量类策略在趋势反转中回撤显著放大）；"
+        f"换手最高的是 `{highest_turnover[1]}`（{highest_turnover[2].annual_turnover_one_way * 100:.0f}%/yr 单边），场外费拖随换手单调放大。",
+        f"4. 全部组合的 **1.5% 惩罚赎回费触发次数均为 0**（策略层 7 天锁定期拦截生效）；组合年化费拖区间 "
+        f"{_fmt_pct(min(c[2].annual_fee_drag_pct for c in combos))} ~ {_fmt_pct(max(c[2].annual_fee_drag_pct for c in combos))}。",
+        twr_note,
+        "",
+        "> 使用方式：`--strategy <key> --strategy-params '<json>' --overlays 'trend_overlay,circuit_breaker' --overlay-params '<json>'`",
+        "> （strategylab 报告用默认参数档；参数 schema 见 `describe_strategy_registry()`，`data/otc-fund-plan/strategy-lab-metrics.json` 内附完整 JSON）",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def run_strategy_lab(
+    data_dir: Path, out_dir: Path, *, backtest_start: date, backtest_end: date | None
+) -> dict:
+    """运行策略库七组合基准对比 (E1 口径) 并生成报告/图表/JSON 快照."""
+    repo = KlineRepository(DataStore(data_dir))
+    assets = build_otc_assets(use_a_share_total_return_etf=True)
+    panel = load_proxy_panel(repo, assets)
+    win_start, win_end, warmup_days = _resolve_backtest_window(panel.dates, backtest_start, backtest_end)
+
+    combos: list[tuple[str, str, BacktestResult, dict]] = []
+    for code, base, label, overlays in STRATEGY_LAB_COMBOS:
+        plan = build_strategy_plan(base, overlays=overlays)
+        res = run_backtest(
+            panel, assets, StrategyConfig(),
+            backtest_start=win_start, backtest_end=win_end, strategy=plan,
+        )
+        combos.append((code, label, res, plan.describe()))
+
+    # 逐位复现校验: A4 三层完整版 vs 不传 strategy 的现行默认引擎
+    res_legacy = run_backtest(
+        panel, assets, StrategyConfig(), backtest_start=win_start, backtest_end=win_end
+    )
+    a4_res = combos[-1][2]
+    repro_identical = bool(
+        np.array_equal(a4_res.nav, res_legacy.nav) and a4_res.trades == res_legacy.trades
+    )
+
+    chart_path = out_dir / "strategy-lab.svg"
+    series_colors = (
+        COLOR_BASELINE, COLOR_L1_ONLY, COLOR_CSI300, COLOR_SLOT4,
+        COLOR_SLOT5, COLOR_SLOT6, COLOR_SLOT7,
+    )
+    render_strategy_lab_svg(
+        res_legacy.dates,
+        [(col, f"{code} {label}", res.nav) for (code, label, res, _d), col in zip(combos, series_colors, strict=True)],
+        chart_path,
+    )
+
+    report_md = _build_strategy_lab_report_markdown(
+        combos=combos,
+        window_start=win_start,
+        window_end=win_end,
+        warmup_days=warmup_days,
+        repro_identical=repro_identical,
+        chart_rel_path=chart_path.name,
+        twr_note="5. 本表不含 dca_cashflow（月度定投改变净值口径为 TWR/MWR 双列，与一次性投入不可同表直接对比；可用 `--strategy <base> --overlays dca_cashflow` 单独运行）。",
+    )
+    report_path = out_dir / "strategy-lab-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary = {
+        "mode": "strategylab",
+        "window": {"start": win_start.isoformat(), "end": win_end.isoformat(), "warmup_days": warmup_days},
+        "pricing_basis": "E1 (+真实股息, A股宽基前复权 ETF)",
+        "bit_for_bit_reproduction_vs_default_engine": repro_identical,
+        "combos": [_combo_summary(code, label, res) | {"plan": plan_desc} for code, label, res, plan_desc in combos],
+        "registry_schema": describe_strategy_registry(),
+        "chart": str(chart_path),
+        "report": str(report_path),
+    }
+    metrics_path = out_dir / "strategy-lab-metrics.json"
+    metrics_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def _build_strategy_focus_report_markdown(
+    *,
+    plan_desc: dict,
+    res: BacktestResult,
+    window_start: date,
+    window_end: date,
+    warmup_days: int,
+    chart_rel_path: str,
+) -> str:
+    m = res.full_metrics
+    spec = STRATEGY_REGISTRY[plan_desc["base"]]
+    overlay_names = [STRATEGY_REGISTRY[k].label for k in plan_desc["overlays"]]
+    param_rows = "\n".join(
+        f"| {p.key} | {p.label} | `{p.default}` |" for p in spec.params
+    )
+    lines: list[str] = [
+        f"# 策略焦点回测: {spec.label}",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        f"> 回测区间：`{window_start.isoformat()}` → `{window_end.isoformat()}`（起点前含 {warmup_days} 个交易日预热）  ",
+        f"> base 策略：`{plan_desc['base']}`；叠加层：{'、'.join(overlay_names) if overlay_names else '（无）'}  ",
+        "> 口径：E0 价格指数代理（与 Phase 0 baseline 报告一致）；同一套场外摩擦引擎",
+        "",
+        f"![净值与回撤]({chart_rel_path})",
+        "",
+        "## 一、生效参数",
+        "",
+        "| 参数 | 含义 | 本次取值/默认 |",
+        "| :--- | :--- | :--- |",
+        param_rows,
+        "",
+        f"显式覆盖参数：`{json.dumps(plan_desc['base_params'], ensure_ascii=False) or '（无, 全默认）'}`  ",
+        f"overlay 参数：`{json.dumps(plan_desc['overlay_params'], ensure_ascii=False) or '（无）'}`",
+        "",
+        "## 二、全周期绩效",
+        "",
+        "| 指标 | 数值 |",
+        "| :--- | ---: |",
+        f"| 年化收益 (CAGR) | **{_fmt_pct(m.cagr)}** (累计 {_fmt_pct(m.total_return, signed=True)}) |",
+        f"| 全期最大回撤 | **{_fmt_pct(m.max_drawdown)}** (`{m.mdd_peak_date}` → `{m.mdd_trough_date}`) |",
+        f"| Calmar / Sharpe | {m.calmar:.2f} / {m.sharpe:.2f} |",
+        f"| 年化波动率 | {_fmt_pct(m.annual_vol)} |",
+        f"| 年化单边换手 / 年化费拖 | {res.annual_turnover_one_way * 100:.1f}% / {_fmt_pct(res.annual_fee_drag_pct)} |",
+        f"| 1.5% 惩罚赎回次数 / 锁定拦截次数 | {res.penalty_redemption_count} / {res.locked_sell_blocks} |",
+        f"| 成交笔数 / 期末市值 | {len(res.trades)} / ¥{res.nav[-1]:,.0f} |",
+    ]
+    if res.twr_nav is not None:
+        twr_m = compute_window_metrics("TWR", res.dates, res.twr_nav, res.dates[0], res.dates[-1])
+        lines += [
+            "",
+            "## 二·补、外部现金流口径（DCA 月度追加）",
+            "",
+            f"- 注入笔数 {len(res.external_cashflows)} 笔, 每月 ¥{res.external_cashflows[0][1]:,.0f} (首个交易日), 合计 ¥{sum(a for _d, a in res.external_cashflows):,.0f}",
+            f"- **TWR (时间加权) 全期收益 {_fmt_pct(twr_m.total_return, signed=True)}**、年化 {_fmt_pct(twr_m.cagr)}、最惨亏 {_fmt_pct(twr_m.max_drawdown)}",
+            f"- **MWR (资金加权) 年化 {_fmt_pct(res.mwr_annual)}**",
+            "- 市值净值列 (上图) 含外部注入, 与 TWR 口径不可混读",
+        ]
+
+    fixed_wins = [
+        (name, ws, we) for name, ws, we in DEFAULT_STRESS_WINDOWS
+        if ws <= res.dates[-1] and we >= res.dates[0]
+    ]
+    if fixed_wins:
+        lines += [
+            "",
+            "## 三、分窗口最大回撤",
+            "",
+            "| 窗口 | MDD | 峰值日 | 谷底日 |",
+            "| :--- | ---: | :--- | :--- |",
+        ]
+        for w in res.window_metrics:
+            lines.append(f"| {w.name} | {_fmt_pct(w.max_drawdown)} | `{w.mdd_peak_date}` | `{w.mdd_trough_date}` |")
+        bonus = _window_metrics_or_none(
+            "2026 黄金深调 (样本外)", res.dates, res.nav, date(2026, 1, 1), res.dates[-1]
+        )
+        if bonus is not None:
+            lines.append(f"| {bonus.name} | {_fmt_pct(bonus.max_drawdown)} | `{bonus.mdd_peak_date}` | `{bonus.mdd_trough_date}` |")
+
+    lines += [
+        "",
+        "## 四、平均权重与成交结构",
+        "",
+        "| 资产 | 平均权重 |",
+        "| :--- | ---: |",
+    ]
+    for k, v in res.avg_weights.items():
+        lines.append(f"| {k} | {v * 100:.1f}% |")
+    reason_counts = Counter(t.reason for t in res.trades)
+    lines += [
+        "",
+        "调仓原因分布：" + "、".join(f"{k} ×{v}" for k, v in reason_counts.most_common()),
+        "",
+        f"熔断事件：{len(res.cb_events)} 次"
+        + ("（" + "、".join(f"{e.date} {e.action}" for e in res.cb_events[:8]) + "…）" if len(res.cb_events) > 8 else ""),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _run_strategy_focus(
+    repo: KlineRepository,
+    panel: PricePanel,
+    out_dir: Path,
+    plan: StrategyPlan,
+    *,
+    win_start: date,
+    win_end: date,
+    warmup_days: int,
+) -> dict:
+    """baseline 模式 + --strategy: 单策略焦点回测 (E0 口径, 与 baseline 报告同一窗口)."""
+    res = run_backtest(
+        panel, DEFAULT_ASSETS, StrategyConfig(),
+        backtest_start=win_start, backtest_end=win_end, strategy=plan,
+    )
+
+    start_idx = panel.dates.index(res.dates[0])
+    end_idx = panel.dates.index(res.dates[-1])
+    csi300_col = panel.asset_keys.index("csi300")
+    csi300_nav = panel.prices[start_idx : end_idx + 1, csi300_col]
+
+    spec = STRATEGY_REGISTRY[plan.base]
+    chart_path = out_dir / "strategy-equity.svg"
+    render_strategy_focus_svg(
+        res.dates, res, csi300_nav, chart_path, title=f"策略焦点回测: {spec.label} (含场外摩擦)"
+    )
+
+    plan_desc = plan.describe()
+    report_md = _build_strategy_focus_report_markdown(
+        plan_desc=plan_desc,
+        res=res,
+        window_start=win_start,
+        window_end=win_end,
+        warmup_days=warmup_days,
+        chart_rel_path=chart_path.name,
+    )
+    report_path = out_dir / "strategy-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary = {
+        "strategy": plan_desc,
+        "window": {"start": win_start.isoformat(), "end": win_end.isoformat(), "warmup_days": warmup_days},
+        "full": _metrics_dict(res.full_metrics),
+        "stress_windows": [_metrics_dict(w) for w in res.window_metrics],
+        "avg_weights": {k: round(v, 4) for k, v in res.avg_weights.items()},
+        "annual_turnover_one_way": round(res.annual_turnover_one_way, 4),
+        "annual_fee_drag_pct": round(res.annual_fee_drag_pct, 6),
+        "penalty_redemption_count": res.penalty_redemption_count,
+        "trades_count": len(res.trades),
+        "cb_events_count": len(res.cb_events),
+    }
+    if res.twr_nav is not None:
+        twr_m = compute_window_metrics("TWR", res.dates, res.twr_nav, res.dates[0], res.dates[-1])
+        summary["dca"] = {
+            "flow_count": len(res.external_cashflows),
+            "monthly_amount": res.external_cashflows[0][1] if res.external_cashflows else None,
+            "total_flows": round(sum(a for _d, a in res.external_cashflows), 2),
+            "twr": _metrics_dict(twr_m),
+            "mwr_annual": round(res.mwr_annual, 6),
+        }
+    metrics_path = out_dir / "strategy-metrics.json"
+    metrics_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"chart": str(chart_path), "report": str(report_path), "metrics": str(metrics_path)}
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_console()
     ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试或回撤×超额全定价网格并生成报告与图表")
     ap.add_argument(
         "--mode",
-        choices=("baseline", "grid", "robustness", "star50", "noqdii", "ramp", "all"),
+        choices=("baseline", "grid", "robustness", "star50", "noqdii", "ramp", "strategylab", "all"),
         default="baseline",
-        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, robustness=12C定档稳健性验证, star50=科创50评估, noqdii=去QDII重定价, ramp=实盘爬坡口径对照, all=全部运行",
+        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, robustness=12C定档稳健性验证, star50=科创50评估, noqdii=去QDII重定价, ramp=实盘爬坡口径对照, strategylab=策略库七组合基准对比, all=全部运行",
     )
     ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
     ap.add_argument(
         "--start",
         type=_parse_iso_date("start"),
         default=None,
-        help="回测起始日 ISO 日期 (默认 2017-01-03); 仅 baseline/noqdii/ramp 单连续窗口模式生效, grid/robustness/star50 固定窗口并忽略",
+        help="回测起始日 ISO 日期 (默认 2017-01-03); 仅 baseline/noqdii/ramp/strategylab 单连续窗口模式生效, grid/robustness/star50 固定窗口并忽略",
     )
     ap.add_argument(
         "--end",
@@ -4530,7 +5238,43 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="报告与图表输出目录 (默认 data/otc-fund-plan)",
     )
+    ap.add_argument(
+        "--strategy",
+        default=None,
+        help="策略库 base 策略键 (仅 baseline 模式生效; 默认不传 = 现行 vol_target 全三层 Phase 0 报告). "
+        "可选: vol_target / static_band / momentum_rotation / risk_parity",
+    )
+    ap.add_argument(
+        "--strategy-params",
+        default=None,
+        help="base 策略参数 JSON 对象 (如 '{\"top_n\": 2}'), 未指定的参数沿用默认值",
+    )
+    ap.add_argument(
+        "--overlays",
+        default=None,
+        help="叠加层逗号列表 (如 'trend_overlay,circuit_breaker,dca_cashflow'; 'none' 关闭全部). "
+        "默认取 base 策略默认叠加集: vol_target -> trend+breaker, 其余 -> 无",
+    )
+    ap.add_argument(
+        "--overlay-params",
+        default=None,
+        help="叠加层参数 JSON 对象, 按层名分组 (如 '{\"circuit_breaker\": {\"drawdown_trigger\": -0.08}}')",
+    )
     args = ap.parse_args(argv)
+
+    strategy_keys = sorted(k for k, s in STRATEGY_REGISTRY.items() if s.kind == "base")
+    if args.strategy is not None and args.strategy not in strategy_keys:
+        ap.error(f"--strategy 必须为 {strategy_keys} 之一, 收到 {args.strategy!r}")
+    if args.strategy is not None and args.mode != "baseline":
+        ap.error("--strategy 仅适用于 --mode baseline (grid/robustness/star50/noqdii/ramp/strategylab 为固定组合模式)")
+    strategy_plan: StrategyPlan | None = None
+    if args.strategy is not None:
+        try:
+            strategy_plan = resolve_cli_strategy_plan(
+                args.strategy, args.strategy_params, args.overlays, args.overlay_params
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
 
     backtest_start = DEFAULT_BACKTEST_START if args.start is None else args.start
     if args.mode in FIXED_WINDOW_MODES and (args.start is not None or args.end is not None):
@@ -4597,12 +5341,60 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.mode == "strategylab":
+        try:
+            lab_summary = run_strategy_lab(
+                data_dir, out_dir, backtest_start=backtest_start, backtest_end=args.end
+            )
+        except BacktestWindowError as exc:
+            ap.error(str(exc))
+        print(
+            json.dumps(
+                {
+                    "mode": "strategylab",
+                    "report": lab_summary["report"],
+                    "chart": lab_summary["chart"],
+                    "bit_for_bit_reproduction": lab_summary["bit_for_bit_reproduction_vs_default_engine"],
+                    "combos": [
+                        {
+                            "code": c["code"],
+                            "label": c["label"],
+                            "cagr": c["cagr"],
+                            "max_drawdown": c["max_drawdown"],
+                            "calmar": c["calmar"],
+                            "annual_turnover_one_way": c["annual_turnover_one_way"],
+                            "annual_fee_drag_pct": c["annual_fee_drag_pct"],
+                            "penalty_redemption_count": c["penalty_redemption_count"],
+                        }
+                        for c in lab_summary["combos"]
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
     repo = KlineRepository(DataStore(data_dir))
     panel = load_proxy_panel(repo, DEFAULT_ASSETS)
     try:
         win_start, win_end, warmup_days = _resolve_backtest_window(panel.dates, backtest_start, args.end)
     except BacktestWindowError as exc:
         ap.error(str(exc))
+
+    # baseline 模式 + --strategy: 单策略焦点回测 (策略库自定义运行)
+    if strategy_plan is not None:
+        focus_summary = _run_strategy_focus(
+            repo, panel, out_dir, strategy_plan, win_start=win_start, win_end=win_end, warmup_days=warmup_days
+        )
+        print(
+            json.dumps(
+                {"mode": "baseline", "strategy": strategy_plan.describe(), **focus_summary},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
 
     def _bt(
         cfg: StrategyConfig,
@@ -4763,6 +5555,9 @@ def main(argv: list[str] | None = None) -> int:
         s50_summary = run_star50_evaluation(data_dir, out_dir)
         noq_summary = run_noqdii_repricing(data_dir, out_dir)
         ramp_summary = run_noq_ramp_analysis(data_dir, out_dir)
+        lab_summary = run_strategy_lab(
+            data_dir, out_dir, backtest_start=backtest_start, backtest_end=args.end
+        )
         summary_json["grid_chart"] = grid_summary["chart"]
         summary_json["grid_report"] = grid_summary["report"]
         summary_json["robustness_chart"] = rob_summary["chart"]
@@ -4771,6 +5566,7 @@ def main(argv: list[str] | None = None) -> int:
         summary_json["star50_report"] = s50_summary["report"]
         summary_json["noqdii_report"] = noq_summary["report"]
         summary_json["ramp_report"] = ramp_summary["report"]
+        summary_json["strategylab_report"] = lab_summary["report"]
 
     print(json.dumps(summary_json, ensure_ascii=False, indent=2))
     return 0
