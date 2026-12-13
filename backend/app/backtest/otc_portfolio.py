@@ -217,6 +217,42 @@ class StrategyConfig:
     enable_circuit_breaker: bool = True
     # 可选: 风险桶内单资产相对桶预算的最低占比下限 (如 {"star50": 0.15} 表示至少占所属风险桶的 15%)
     intra_sleeve_min_shares: dict[str, float] = field(default_factory=dict)
+    # 可选: Phase 1 试跑爬坡配置 (ramp_trading_days > 0 时按交易日进度线性爬坡至稳态参数)
+    ramp_trading_days: int = 0
+    ramp_start_risk_cap: float | None = None
+    ramp_start_target_vol: float | None = None
+    ramp_start_bond_weight: float | None = None
+    ramp_milestone_days: int = 20  # 爬坡期内每 20 交易日 (~1个月) 允许按新目标步进调仓
+
+
+def resolve_ramped_config(cfg: StrategyConfig, step: int) -> StrategyConfig:
+    """按已运行交易日数 step 严格因果解析爬坡期内的有效 L1 参数.
+
+    未启用爬坡 (ramp_trading_days <= 0) 或已满期时原样返回 cfg.
+    """
+    if cfg.ramp_trading_days <= 0 or step >= cfg.ramp_trading_days:
+        return cfg
+
+    from dataclasses import replace
+
+    prog = max(0.0, min(1.0, step / float(cfg.ramp_trading_days)))
+    start_risk = cfg.total_risk_cap if cfg.ramp_start_risk_cap is None else cfg.ramp_start_risk_cap
+    start_vol = cfg.target_vol if cfg.ramp_start_target_vol is None else cfg.ramp_start_target_vol
+    start_bond = cfg.bond_base_weight if cfg.ramp_start_bond_weight is None else cfg.ramp_start_bond_weight
+
+    eff_risk = start_risk + prog * (cfg.total_risk_cap - start_risk)
+    eff_vol = start_vol + prog * (cfg.target_vol - start_vol)
+    eff_bond = start_bond + prog * (cfg.bond_base_weight - start_bond)
+    risk_ratio = (eff_risk / cfg.total_risk_cap) if cfg.total_risk_cap > 1e-12 else 1.0
+    eff_sleeves = {k: v * risk_ratio for k, v in cfg.sleeve_caps.items()}
+
+    return replace(
+        cfg,
+        total_risk_cap=eff_risk,
+        target_vol=eff_vol,
+        bond_base_weight=eff_bond,
+        sleeve_caps=eff_sleeves,
+    )
 
 
 @dataclass
@@ -1313,10 +1349,19 @@ def run_backtest(
         out_cb_active[step] = cb_active
         out_cb_mult[step] = cb_mult
 
-        if not (is_weekly_review or cb_changed_today):
+        is_ramp_milestone = (
+            cfg.ramp_trading_days > 0
+            and 0 < step <= cfg.ramp_trading_days
+            and (
+                step == cfg.ramp_trading_days
+                or (cfg.ramp_milestone_days > 0 and step % cfg.ramp_milestone_days == 0)
+            )
+        )
+        if not (is_weekly_review or cb_changed_today or is_ramp_milestone):
             continue
 
-        # 4b) 计算第一层 + 第二层 + 第三层目标权重
+        # 4b) 计算第一层 + 第二层 + 第三层目标权重 (爬坡期内按交易日进度线性解析有效 L1 参数)
+        eff_cfg = resolve_ramped_config(cfg, step)
         win_prices = prices[t - cfg.vol_window : t + 1]
         active_mask = np.all(np.isfinite(win_prices) & (win_prices > 0.0), axis=0)
         # 识别中途新上市且首次满 60 日预热的资产, 在该周评日触发所属风险桶的一次性纳入再平衡
@@ -1328,7 +1373,7 @@ def run_backtest(
                     newly_active_sleeves.add(a.sleeve)
 
         ret_win = daily_rets_all[t - cfg.vol_window + 1 : t + 1]
-        base_w, ex_vol = compute_layer1_target_weights(ret_win, assets, cfg, active_mask=active_mask)
+        base_w, ex_vol = compute_layer1_target_weights(ret_win, assets, eff_cfg, active_mask=active_mask)
         out_ex_ante_vol[step] = ex_vol
 
         target_w: dict[str, float] = {}
@@ -1383,10 +1428,11 @@ def run_backtest(
             )
             is_initial = step == 0
             is_sleeve_entry = a.sleeve in newly_active_sleeves
-            # 熔断减半/恢复强制触发风险资产调仓; 新资产首次纳桶按目标步进; 常规要求偏离 >= 5% 或档位变化
+            # 熔断减半/恢复强制触发风险资产调仓; 爬坡期月度节点/新资产首次纳桶按目标步进; 常规要求偏离 >= 5% 或档位变化
             should_trade = (
                 is_initial
                 or is_sleeve_entry
+                or is_ramp_milestone
                 or (cb_changed_today and a.category == "risk")
                 or tier_changed
                 or abs(drift) >= cfg.drift_threshold
@@ -1415,7 +1461,7 @@ def run_backtest(
                             else (
                                 "new_asset_entry"
                                 if is_sleeve_entry and abs(drift) < cfg.drift_threshold
-                                else "drift>=5%"
+                                else ("ramp_step" if is_ramp_milestone and abs(drift) < cfg.drift_threshold else "drift>=5%")
                             )
                         )
                     )
@@ -1534,3 +1580,240 @@ def run_backtest(
         window_metrics=w_metrics,
         total_alpha_drift_rmb=total_alpha_drift_rmb,
     )
+
+
+# ================================================================
+# Stage 4: 稳健性滚动统计与合成尾部压力面板构造
+# ================================================================
+
+
+@dataclass(frozen=True)
+class RollingWindowStats:
+    """日度滚动 N 年窗口的收益与回撤分布汇总."""
+
+    window_years: int
+    window_count: int
+    worst_cagr: float
+    worst_cagr_start: date
+    worst_cagr_end: date
+    p10_cagr: float
+    median_cagr: float
+    best_cagr: float
+    best_cagr_start: date
+    best_cagr_end: date
+    worst_mdd: float
+    worst_mdd_start: date
+    worst_mdd_end: date
+    median_mdd: float
+    pct_positive: float
+    pct_ge_6pct: float
+    pct_ge_8pct: float
+    series_end_dates: tuple[date, ...]
+    series_cagr: tuple[float, ...]
+    series_mdd: tuple[float, ...]
+
+
+def compute_rolling_window_stats(
+    dates: list[date],
+    nav: np.ndarray,
+    *,
+    window_years: int = 3,
+) -> RollingWindowStats:
+    """按精确自然年跨度滑动计算全部滚动 N 年持有窗口的 CAGR 与 MDD 分布."""
+    n = len(dates)
+    if n < 2 or len(nav) != n:
+        raise ValueError("dates 与 nav 长度不匹配或样本不足")
+
+    end_dates: list[date] = []
+    cagrs: list[float] = []
+    mdds: list[float] = []
+    starts: list[date] = []
+
+    j = 0
+    for i in range(n):
+        d0 = dates[i]
+        try:
+            target_end = date(d0.year + window_years, d0.month, d0.day)
+        except ValueError:
+            # 闰年 2 月 29 日回落至 2 月 28 日
+            target_end = date(d0.year + window_years, d0.month, 28)
+        while j < n and dates[j] < target_end:
+            j += 1
+        if j >= n:
+            break
+        sub = nav[i : j + 1]
+        if sub[0] <= 0 or sub[-1] <= 0:
+            continue
+        yrs = max((dates[j] - dates[i]).days / 365.25, 1e-6)
+        cagr = float((sub[-1] / sub[0]) ** (1.0 / yrs) - 1.0)
+        rmax = np.maximum.accumulate(sub)
+        mdd = float(np.min(sub / rmax - 1.0))
+        starts.append(d0)
+        end_dates.append(dates[j])
+        cagrs.append(cagr)
+        mdds.append(mdd)
+
+    if not cagrs:
+        raise ValueError(f"样本跨度不足 {window_years} 个自然年, 无法计算滚动窗口")
+
+    c_arr = np.array(cagrs, dtype=np.float64)
+    m_arr = np.array(mdds, dtype=np.float64)
+    i_worst_c = int(np.argmin(c_arr))
+    i_best_c = int(np.argmax(c_arr))
+    i_worst_m = int(np.argmin(m_arr))
+
+    return RollingWindowStats(
+        window_years=window_years,
+        window_count=len(cagrs),
+        worst_cagr=float(c_arr[i_worst_c]),
+        worst_cagr_start=starts[i_worst_c],
+        worst_cagr_end=end_dates[i_worst_c],
+        p10_cagr=float(np.percentile(c_arr, 10)),
+        median_cagr=float(np.median(c_arr)),
+        best_cagr=float(c_arr[i_best_c]),
+        best_cagr_start=starts[i_best_c],
+        best_cagr_end=end_dates[i_best_c],
+        worst_mdd=float(m_arr[i_worst_m]),
+        worst_mdd_start=starts[i_worst_m],
+        worst_mdd_end=end_dates[i_worst_m],
+        median_mdd=float(np.median(m_arr)),
+        pct_positive=float(np.mean(c_arr > 0.0)),
+        pct_ge_6pct=float(np.mean(c_arr >= 0.06)),
+        pct_ge_8pct=float(np.mean(c_arr >= 0.08)),
+        series_end_dates=tuple(end_dates),
+        series_cagr=tuple(float(x) for x in c_arr),
+        series_mdd=tuple(float(x) for x in m_arr),
+    )
+
+
+def apply_downside_amplification_stress(
+    panel: PricePanel,
+    assets: tuple[AssetSpec, ...],
+    *,
+    start_date: date,
+    end_date: date,
+    downside_multiplier: float = 1.5,
+) -> PricePanel:
+    """【合成压力假设】在指定窗口内将全部风险资产的负日收益率放大指定倍数 (仅跌方向).
+
+    严格保持窗口之前价格序列不变, 窗口后按原日收益率续接, 避免污染前期因果状态.
+    """
+    if downside_multiplier <= 0:
+        raise ValueError("downside_multiplier 必须大于 0")
+    prices = panel.prices.copy()
+    dates = panel.dates
+    n = len(dates)
+    orig_rets = np.zeros_like(prices)
+    orig_rets[1:] = np.where(prices[:-1] > 0, prices[1:] / prices[:-1] - 1.0, 0.0)
+    mod_rets = orig_rets.copy()
+
+    risk_cols = [i for i, a in enumerate(assets) if a.category == "risk"]
+    win_idx = [t for t in range(1, n) if start_date <= dates[t] <= end_date]
+    if not win_idx:
+        raise ValueError(f"价格面板在 [{start_date}, {end_date}] 内无有效交易日")
+
+    for t in win_idx:
+        for c in risk_cols:
+            if mod_rets[t, c] < 0.0:
+                mod_rets[t, c] = max(mod_rets[t, c] * downside_multiplier, -0.99)
+
+    new_prices = prices.copy()
+    for t in range(win_idx[0], n):
+        new_prices[t] = new_prices[t - 1] * (1.0 + mod_rets[t])
+
+    return PricePanel(
+        dates=list(dates),
+        asset_keys=list(panel.asset_keys),
+        prices=new_prices,
+        tradable=panel.tradable.copy(),
+        source_symbol=dict(panel.source_symbol),
+    )
+
+
+def _solve_comove_beta(driver_returns: np.ndarray, target_cum_return: float) -> float:
+    """二分求解正相关系数 beta >= 0 使 prod(1 + beta * driver_returns) - 1 == target_cum_return."""
+    if target_cum_return >= 0.0:
+        return 0.0
+    lo, hi = 0.0, 5.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if np.any(1.0 + mid * driver_returns <= 1e-6):
+            hi = mid
+            continue
+        cum = float(np.prod(1.0 + mid * driver_returns) - 1.0)
+        if cum > target_cum_return:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def apply_correlation_breakdown_stress(
+    panel: PricePanel,
+    assets: tuple[AssetSpec, ...],
+    *,
+    start_date: date,
+    end_date: date,
+    bond_shock: float = -0.03,
+    gold_shock: float = -0.10,
+    driver_key: str = "csi300",
+    mode: Literal["co_move", "additive_drift"] = "co_move",
+) -> PricePanel:
+    """【合成压力假设】相关性归一压力测试: 窗口内利率债与黄金与 A 股同向下跌或叠加负冲击.
+
+    - mode="co_move": 窗口内利率债与黄金日收益替换为与 driver_key (默认 csi300) 完全正相关路径,
+      缩放系数校准使窗口累计收益精确等于 bond_shock (-3%) 与 gold_shock (-10%).
+    - mode="additive_drift": 保留窗口内真实日波动路径, 按自然日复利叠加 bond_shock / gold_shock 年化负冲击.
+    """
+    prices = panel.prices.copy()
+    dates = panel.dates
+    n = len(dates)
+    orig_rets = np.zeros_like(prices)
+    orig_rets[1:] = np.where(prices[:-1] > 0, prices[1:] / prices[:-1] - 1.0, 0.0)
+    mod_rets = orig_rets.copy()
+
+    win_idx = [t for t in range(1, n) if start_date <= dates[t] <= end_date]
+    if not win_idx:
+        raise ValueError(f"价格面板在 [{start_date}, {end_date}] 内无有效交易日")
+
+    bond_cols = [i for i, a in enumerate(assets) if a.category == "bond"]
+    gold_cols = [i for i, a in enumerate(assets) if a.sleeve == "gold"]
+
+    if mode == "co_move":
+        if driver_key not in panel.asset_keys:
+            raise ValueError(f"driver_key {driver_key} 不在价格面板资产清单中")
+        driver_col = panel.asset_keys.index(driver_key)
+        r_driver = orig_rets[win_idx, driver_col]
+        beta_bond = _solve_comove_beta(r_driver, bond_shock)
+        beta_gold = _solve_comove_beta(r_driver, gold_shock)
+        for t in win_idx:
+            rd = orig_rets[t, driver_col]
+            for c in bond_cols:
+                mod_rets[t, c] = max(beta_bond * rd, -0.99)
+            for c in gold_cols:
+                mod_rets[t, c] = max(beta_gold * rd, -0.99)
+    elif mode == "additive_drift":
+        for t in win_idx:
+            cal_days = max((dates[t] - dates[t - 1]).days, 0)
+            b_drag = (1.0 + bond_shock) ** (cal_days / 365.0) - 1.0
+            g_drag = (1.0 + gold_shock) ** (cal_days / 365.0) - 1.0
+            for c in bond_cols:
+                mod_rets[t, c] = max((1.0 + mod_rets[t, c]) * (1.0 + b_drag) - 1.0, -0.99)
+            for c in gold_cols:
+                mod_rets[t, c] = max((1.0 + mod_rets[t, c]) * (1.0 + g_drag) - 1.0, -0.99)
+    else:
+        raise ValueError(f"不支持的相关性压力模式: {mode}")
+
+    new_prices = prices.copy()
+    for t in range(win_idx[0], n):
+        new_prices[t] = new_prices[t - 1] * (1.0 + mod_rets[t])
+
+    return PricePanel(
+        dates=list(dates),
+        asset_keys=list(panel.asset_keys),
+        prices=new_prices,
+        tradable=panel.tradable.copy(),
+        source_symbol=dict(panel.source_symbol),
+    )
+
+

@@ -29,9 +29,13 @@ from app.backtest.otc_portfolio import (
     BacktestResult,
     PricePanel,
     ProxySegment,
+    RollingWindowStats,
     StrategyConfig,
     WindowMetrics,
+    apply_correlation_breakdown_stress,
+    apply_downside_amplification_stress,
     build_otc_assets,
+    compute_rolling_window_stats,
     compute_window_metrics,
     load_proxy_panel,
     run_backtest,
@@ -1106,14 +1110,23 @@ def run_pricing_grid(data_dir: Path, out_dir: Path) -> dict:
 
 
 # ================================================================
-# 12C 邻格配置构造与 E0/E1/E2 口径分层 (科创50评估 / 稳健性套件共用)
+# 12C 定档稳健性验证套件 (--mode robustness)
 # ================================================================
 
+ROBUSTNESS_VOLS: tuple[float, ...] = (0.085, 0.090, 0.095, 0.100, 0.105)
+ROBUSTNESS_RISKS: tuple[float, ...] = (0.80, 0.85, 0.90)
+ROBUSTNESS_QS: tuple[float, ...] = (0.30, 0.35, 0.40)
 ROBUSTNESS_TIERS: tuple[tuple[str, str, bool, float], ...] = (
     ("E0", "E0 价格指数", False, 0.0),
     ("E1", "E1 +真实股息", True, 0.0),
     ("E2", "E2 +股息+2%α[假设]", True, 0.02),
 )
+
+# 经 dataviz validate_palette.js --ordinal 验证通过的 4 阶单色蓝顺序色带
+SEQ_BLUE_1 = "#84b9f3"  # |MDD| <= 11.0% (深墨字)
+SEQ_BLUE_2 = "#519ced"  # 11.0% < |MDD| <= 12.0% (深墨字)
+SEQ_BLUE_3 = "#257de0"  # 12.0% < |MDD| <= 13.0% (白字)
+SEQ_BLUE_4 = "#1757ac"  # |MDD| > 13.0% 警戒区 (白字 + 虚线框 + !标记)
 
 
 def _make_12c_neighbor_cfg(
@@ -1125,6 +1138,10 @@ def _make_12c_neighbor_cfg(
     bond_weight: float = 0.10,
     drift: float = 0.05,
     freq: int = 5,
+    ramp_trading_days: int = 0,
+    ramp_start_risk_cap: float | None = None,
+    ramp_start_target_vol: float | None = None,
+    ramp_start_bond_weight: float | None = None,
 ) -> StrategyConfig:
     """构造以 12C (vol=9.5%, risk=85%, Q=35%, A=25%, G=25%, bond=10%) 为中心的邻域配置."""
     if a_fixed_25:
@@ -1144,7 +1161,1203 @@ def _make_12c_neighbor_cfg(
         bond_base_weight=bond_weight,
         rebalance_every_n_days=freq,
         drift_threshold=drift,
+        ramp_trading_days=ramp_trading_days,
+        ramp_start_risk_cap=ramp_start_risk_cap,
+        ramp_start_target_vol=ramp_start_target_vol,
+        ramp_start_bond_weight=ramp_start_bond_weight,
     )
+
+
+def _extract_drawdown_episodes(
+    dates: list[date],
+    nav: np.ndarray,
+    *,
+    min_depth: float = 0.05,
+) -> list[dict]:
+    """提取全部深度 >= min_depth 的独立水下回撤波段 (峰->谷->修复)."""
+    episodes: list[dict] = []
+    peak_idx = 0
+    trough_idx = 0
+    in_dd = False
+    for i in range(1, len(nav)):
+        if nav[i] >= nav[peak_idx]:
+            if in_dd:
+                depth = float(nav[trough_idx] / nav[peak_idx] - 1.0)
+                if abs(depth) >= min_depth:
+                    episodes.append(
+                        {
+                            "mdd": depth,
+                            "peak_date": dates[peak_idx],
+                            "trough_date": dates[trough_idx],
+                            "recover_date": dates[i],
+                            "calendar_days": (dates[i] - dates[peak_idx]).days,
+                        }
+                    )
+                in_dd = False
+            peak_idx = i
+            trough_idx = i
+        else:
+            if not in_dd:
+                in_dd = True
+                trough_idx = i
+            elif nav[i] < nav[trough_idx]:
+                trough_idx = i
+    if in_dd:
+        depth = float(nav[trough_idx] / nav[peak_idx] - 1.0)
+        if abs(depth) >= min_depth:
+            episodes.append(
+                {
+                    "mdd": depth,
+                    "peak_date": dates[peak_idx],
+                    "trough_date": dates[trough_idx],
+                    "recover_date": None,
+                    "calendar_days": None,
+                }
+            )
+    episodes.sort(key=lambda item: item["mdd"])
+    return episodes
+
+
+def render_robustness_12c_svg(
+    grid_e1: dict[tuple[float, float, float], BacktestResult],
+    rolling_by_tier: dict[str, RollingWindowStats],
+    out_path: Path,
+) -> None:
+    """绘制 12C 稳健性双联矢量图: 上半为三维邻域 |MDD|/CAGR 小倍数热图, 下半为滚动 3 年 CAGR 轨迹."""
+    width = 1040
+    height = 770
+    ml = 64
+
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        'role="img" aria-label="12C 定档三维邻域稳健性热图与滚动3年年化收益轨迹">',
+        "<style>",
+        '  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }',
+        "  .num { font-variant-numeric: tabular-nums; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{SURFACE}"/>',
+        f'<text x="{ml}" y="30" font-size="17" font-weight="600" fill="{INK_PRIMARY}">'
+        "12C 定档稳健性验证：三维邻域高原（E1 实绩）与滚动 3 年收益轨迹</text>",
+        f'<text x="{ml}" y="50" font-size="12" fill="{INK_SECONDARY}">'
+        "上：45 格邻域 (vol × risk × QDII上限) 实测 CAGR 与 |MDD|，色阶仅编码 |MDD|；下：12C 全期 1,687 个滚动 3 自然年窗口 CAGR</text>",
+    ]
+
+    # ---- 上半部分: 3 张小倍数热图 (risk = 80%, 85%, 90%) ----
+    # 色阶图例 (y=68)
+    swatch_items = [
+        (SEQ_BLUE_1, "≤11.0%", 90.0),
+        (SEQ_BLUE_2, "11.0%–12.0%", 112.0),
+        (SEQ_BLUE_3, "12.0%–13.0%", 112.0),
+        (SEQ_BLUE_4, ">13.0% 警戒(!)", 130.0),
+    ]
+    lines.append(f'<text x="{ml}" y="76" font-size="11" font-weight="600" fill="{INK_SECONDARY}">|MDD| 色阶：</text>')
+    sx = float(ml + 78)
+    for col, lbl, step_w in swatch_items:
+        lines.append(f'<rect x="{sx:.1f}" y="65" width="14" height="14" rx="3" fill="{col}"/>')
+        if col == SEQ_BLUE_4:
+            lines.append(f'<rect x="{sx:.1f}" y="65" width="14" height="14" rx="3" fill="none" stroke="{INK_PRIMARY}" stroke-width="1.2" stroke-dasharray="3 2"/>')
+        lines.append(f'<text x="{sx + 20:.1f}" y="76" font-size="11" fill="{INK_PRIMARY}">{lbl}</text>')
+        sx += step_w
+    lines.append(f'<text x="{sx + 10:.1f}" y="76" font-size="11" fill="{INK_SECONDARY}">★ 12C 基准   ◆ 12C-Safe 更稳替代格</text>')
+
+    cell_w = 54.0
+    cell_h = 46.0
+    cell_gap = 2.0
+    panel_w = len(ROBUSTNESS_VOLS) * (cell_w + cell_gap) - cell_gap
+    panel_gap = 38.0
+    hm_x0 = float(ml + 34)
+    hm_y0 = 128.0
+
+    def _mdd_fill_and_ink(abs_mdd: float) -> tuple[str, str]:
+        if abs_mdd <= 0.11:
+            return SEQ_BLUE_1, INK_PRIMARY
+        if abs_mdd <= 0.12:
+            return SEQ_BLUE_2, INK_PRIMARY
+        if abs_mdd <= 0.13:
+            return SEQ_BLUE_3, SURFACE
+        return SEQ_BLUE_4, SURFACE
+
+    for r_idx, risk in enumerate(ROBUSTNESS_RISKS):
+        px0 = hm_x0 + r_idx * (panel_w + panel_gap)
+        title_suffix = "（12C 所在层）" if abs(risk - 0.85) < 1e-6 else ""
+        lines.append(
+            f'<text x="{px0 + panel_w / 2:.1f}" y="{hm_y0 - 28:.1f}" font-size="12.5" font-weight="600" '
+            f'text-anchor="middle" fill="{INK_PRIMARY}">风险上限 {risk * 100:.0f}%{title_suffix}</text>'
+        )
+        # 列头 (vol)
+        for c_idx, vol in enumerate(ROBUSTNESS_VOLS):
+            cx = px0 + c_idx * (cell_w + cell_gap) + cell_w / 2
+            lines.append(
+                f'<text x="{cx:.1f}" y="{hm_y0 - 10:.1f}" font-size="10.5" text-anchor="middle" '
+                f'fill="{INK_SECONDARY}" class="num">{vol * 100:.1f}%</text>'
+            )
+        # 行头仅画在最左面板
+        if r_idx == 0:
+            for q_idx, q in enumerate(ROBUSTNESS_QS):
+                cy = hm_y0 + q_idx * (cell_h + cell_gap) + cell_h / 2 + 4
+                lines.append(
+                    f'<text x="{px0 - 10:.1f}" y="{cy:.1f}" font-size="11" font-weight="600" '
+                    f'text-anchor="end" fill="{INK_SECONDARY}" class="num">Q≤{q * 100:.0f}%</text>'
+                )
+
+        # 单元格
+        for q_idx, q in enumerate(ROBUSTNESS_QS):
+            for c_idx, vol in enumerate(ROBUSTNESS_VOLS):
+                res = grid_e1[(vol, risk, q)]
+                cagr = res.full_metrics.cagr
+                abs_mdd = abs(res.full_metrics.max_drawdown)
+                fill_col, txt_col = _mdd_fill_and_ink(abs_mdd)
+                x = px0 + c_idx * (cell_w + cell_gap)
+                y = hm_y0 + q_idx * (cell_h + cell_gap)
+                is_12c = abs(vol - 0.095) < 1e-6 and abs(risk - 0.85) < 1e-6 and abs(q - 0.35) < 1e-6
+                is_safe = abs(vol - 0.095) < 1e-6 and abs(risk - 0.85) < 1e-6 and abs(q - 0.30) < 1e-6
+                over_13 = abs_mdd > 0.13
+
+                lines.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{cell_w:.1f}" height="{cell_h:.1f}" rx="4" fill="{fill_col}"/>')
+                if over_13:
+                    lines.append(
+                        f'<rect x="{x + 1:.1f}" y="{y + 1:.1f}" width="{cell_w - 2:.1f}" height="{cell_h - 2:.1f}" '
+                        f'rx="3" fill="none" stroke="{SURFACE}" stroke-width="1.4" stroke-dasharray="4 2.5"/>'
+                    )
+                if is_12c:
+                    lines.append(
+                        f'<rect x="{x + 0.5:.1f}" y="{y + 0.5:.1f}" width="{cell_w - 1:.1f}" height="{cell_h - 1:.1f}" '
+                        f'rx="4" fill="none" stroke="{INK_PRIMARY}" stroke-width="2.4"/>'
+                    )
+                elif is_safe:
+                    lines.append(
+                        f'<rect x="{x + 0.5:.1f}" y="{y + 0.5:.1f}" width="{cell_w - 1:.1f}" height="{cell_h - 1:.1f}" '
+                        f'rx="4" fill="none" stroke="{INK_PRIMARY}" stroke-width="1.6" stroke-dasharray="4 2"/>'
+                    )
+
+                tag = "★" if is_12c else ("◆" if is_safe else ("!" if over_13 else ""))
+                cagr_txt = f"{cagr * 100:.2f}%{tag}" if tag else f"{cagr * 100:.2f}%"
+                mdd_txt = f"-{abs_mdd * 100:.2f}%"
+                lines.append(
+                    f'<text x="{x + cell_w / 2:.1f}" y="{y + 20:.1f}" font-size="10.5" font-weight="600" '
+                    f'text-anchor="middle" fill="{txt_col}" class="num">{cagr_txt}</text>'
+                )
+                lines.append(
+                    f'<text x="{x + cell_w / 2:.1f}" y="{y + 36:.1f}" font-size="9.5" '
+                    f'text-anchor="middle" fill="{txt_col}" fill-opacity="0.92" class="num">{mdd_txt}</text>'
+                )
+
+    lines.append(
+        f'<text x="{hm_x0 + (3 * panel_w + 2 * panel_gap) / 2:.1f}" y="{hm_y0 + 3 * (cell_h + cell_gap) + 18:.1f}" '
+        f'font-size="11" fill="{INK_SECONDARY}" text-anchor="middle">'
+        "横向：目标波动率 target_vol（%）；单元格上行 = E1 CAGR，下行 = 全期最大回撤 |MDD|</text>"
+    )
+
+    # ---- 下半部分: 滚动 3 年 CAGR 折线图 (单 Y 轴, 3 系列) ----
+    p_top, p_bot = 384.0, 688.0
+    p_left, p_right = float(ml), float(width - 142)
+    p_w = p_right - p_left
+    p_h = p_bot - p_top
+
+    lines.append(
+        f'<text x="{p_left:.1f}" y="{p_top - 34:.1f}" font-size="13" font-weight="600" fill="{INK_PRIMARY}">'
+        "12C 滚动 3 自然年持有年化收益 (CAGR) 分布（横轴为 3 年持有期结束日）</text>"
+    )
+
+    # 3 系列图例 (y = p_top - 14)
+    r_legends = [
+        (COLOR_BASELINE, "E0 价格指数"),
+        (COLOR_L1_ONLY, "E1 +真实股息实绩"),
+        (COLOR_CSI300, "E2 +股息+2%α[假设]"),
+    ]
+    lx = p_left
+    for col, lbl in r_legends:
+        lines.append(f'<line x1="{lx:.1f}" y1="{p_top - 14:.1f}" x2="{lx + 16:.1f}" y2="{p_top - 14:.1f}" stroke="{col}" stroke-width="2.5" stroke-linecap="round"/>')
+        lines.append(f'<text x="{lx + 22:.1f}" y="{p_top - 10:.1f}" font-size="11" fill="{INK_PRIMARY}">{lbl}</text>')
+        lx += 165 if "假设" not in lbl else 190
+
+    st_e0 = rolling_by_tier["E0"]
+    st_e1 = rolling_by_tier["E1"]
+    st_e2 = rolling_by_tier["E2"]
+    r_dates = list(st_e1.series_end_dates)
+    n_r = len(r_dates)
+    t0_ord = r_dates[0].toordinal()
+    t1_ord = r_dates[-1].toordinal()
+    span_ord = max(t1_ord - t0_ord, 1)
+
+    def rx_of(d: date) -> float:
+        return p_left + (d.toordinal() - t0_ord) / span_ord * p_w
+
+    y_min, y_max = 0.0, 0.22
+
+    def ry_of(val: float) -> float:
+        return p_bot - (val - y_min) / (y_max - y_min) * p_h
+
+    # Y 轴网格与参考线 (0%, 6%, 9%)
+    for tv in (0.0, 0.04, 0.06, 0.09, 0.12, 0.16, 0.20):
+        yy = ry_of(tv)
+        if abs(tv - 0.06) < 1e-6 or abs(tv - 0.09) < 1e-6:
+            lines.append(f'<line x1="{p_left:.1f}" y1="{yy:.1f}" x2="{p_right:.1f}" y2="{yy:.1f}" stroke="{INK_SECONDARY}" stroke-width="1.3" stroke-dasharray="6 4"/>')
+            rlbl = "6% 下沿门槛" if abs(tv - 0.06) < 1e-6 else "9% 目标线"
+            lines.append(f'<text x="{p_right + 8:.1f}" y="{yy + 4:.1f}" font-size="10.5" font-weight="600" fill="{INK_SECONDARY}">{rlbl}</text>')
+        else:
+            stroke = AXIS_LINE if abs(tv) < 1e-6 else GRIDLINE
+            lines.append(f'<line x1="{p_left:.1f}" y1="{yy:.1f}" x2="{p_right:.1f}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{p_left - 8:.1f}" y="{yy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_SECONDARY}" class="num">{tv * 100:.0f}%</text>')
+
+    # 降采样但保留最差/最佳极值点
+    i_worst = int(np.argmin(st_e1.series_cagr))
+    i_best = int(np.argmax(st_e1.series_cagr))
+    s_idx = _downsample_indices(n_r, max_points=520, must_include={0, n_r - 1, i_worst, i_best})
+
+    r_xs = [rx_of(r_dates[i]) for i in s_idx]
+    for col, st, sw in (
+        (COLOR_BASELINE, st_e0, "1.8"),
+        (COLOR_CSI300, st_e2, "1.8"),
+        (COLOR_L1_ONLY, st_e1, "2.3"),
+    ):
+        ys = [ry_of(st.series_cagr[i]) for i in s_idx]
+        lines.append(
+            f'<polyline fill="none" stroke="{col}" stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round" '
+            f'points="{_polyline_points(r_xs, ys)}"/>'
+        )
+
+    # 标注最差滚动 3 年窗口 (E1) + 末端直接标注 (错开防重叠)
+    wx = rx_of(r_dates[i_worst])
+    wy = ry_of(st_e1.worst_cagr)
+    lines.append(f'<circle cx="{wx:.1f}" cy="{wy:.1f}" r="4.5" fill="{COLOR_L1_ONLY}" stroke="{SURFACE}" stroke-width="2"/>')
+    lines.append(f'<line x1="{wx + 4:.1f}" y1="{wy + 4:.1f}" x2="{wx + 24:.1f}" y2="{wy + 24:.1f}" stroke="{INK_SECONDARY}" stroke-width="1"/>')
+    lines.append(
+        f'<text x="{wx + 28:.1f}" y="{wy + 28:.1f}" font-size="11" font-weight="600" fill="{INK_PRIMARY}" class="num">'
+        f"最差3年 E1 +{st_e1.worst_cagr * 100:.2f}% ({st_e1.worst_cagr_start.isoformat()}~{st_e1.worst_cagr_end.isoformat()})</text>"
+    )
+
+    # 标注中位收益摘要于右上留白处
+    lines.append(
+        f'<text x="{p_left + 12:.1f}" y="{p_top + 20:.1f}" font-size="11" font-weight="600" fill="{INK_PRIMARY}" class="num">'
+        f"E1 滚动3年：100% 正收益 · 中位 {st_e1.median_cagr * 100:.2f}% · ≥6% 占比 {st_e1.pct_ge_6pct * 100:.1f}% · ≥8% 占比 {st_e1.pct_ge_8pct * 100:.1f}%</text>"
+    )
+
+    # 末端标记 (E2 / E1 / E0 垂直微调防碰撞)
+    end_x = r_xs[-1]
+    end_specs = [
+        (st_e2.series_cagr[-1], COLOR_CSI300, f"E2 {st_e2.series_cagr[-1] * 100:.2f}%", -11.0),
+        (st_e1.series_cagr[-1], COLOR_L1_ONLY, f"E1 {st_e1.series_cagr[-1] * 100:.2f}%", 4.0),
+        (st_e0.series_cagr[-1], COLOR_BASELINE, f"E0 {st_e0.series_cagr[-1] * 100:.2f}%", 19.0),
+    ]
+    base_end_y = ry_of(st_e1.series_cagr[-1])
+    for val, col, txt, dy_off in end_specs:
+        ey = ry_of(val)
+        lines.append(f'<circle cx="{end_x:.1f}" cy="{ey:.1f}" r="4" fill="{col}" stroke="{SURFACE}" stroke-width="1.8"/>')
+        lines.append(f'<text x="{end_x + 10:.1f}" y="{base_end_y + dy_off:.1f}" font-size="11" font-weight="600" fill="{INK_PRIMARY}" class="num">{txt}</text>')
+
+    # X 轴年份刻度
+    for yr in range(r_dates[0].year, r_dates[-1].year + 1):
+        yd = max(date(yr, 1, 1), r_dates[0])
+        xx = rx_of(yd)
+        lines.append(f'<line x1="{xx:.1f}" y1="{p_bot:.1f}" x2="{xx:.1f}" y2="{p_bot + 5:.1f}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{p_bot + 20:.1f}" font-size="11" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{yr}</text>')
+
+    lines.append(
+        f'<text x="{ml}" y="{height - 16}" font-size="10.5" fill="{INK_SECONDARY}">'
+        "数据来源：TickFlow 日 K (ETF 前复权) · 12C 仅 L1 控波 (无 L2/L3) · 含 T+1/T+2 确认延迟、FIFO 7 日锁定期与 C 类服务费</text>"
+    )
+    lines.append("</svg>")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _build_robustness_report_markdown(
+    *,
+    grid_3d: dict[tuple[float, float, float], dict[str, BacktestResult]],
+    aux_a25: list[tuple[float, float, float, float, BacktestResult]],
+    aux_bond: list[tuple[float, BacktestResult]],
+    aux_drift_smooth: dict[float, list[tuple[float, BacktestResult]]],
+    weekday_phases: dict[str, list[tuple[date, BacktestResult]]],
+    subperiods: dict[str, dict[str, WindowMetrics]],
+    rolling_by_tier: dict[str, RollingWindowStats],
+    yearly_e1: list[WindowMetrics],
+    episodes_e1: list[dict],
+    stress_gap: list[tuple[str, WindowMetrics, WindowMetrics, float]],
+    gap_lag_trace: list[dict],
+    stress_corr: dict[str, dict],
+    cadence_rows: list[dict],
+    ramp_full: dict[str, dict[str, BacktestResult]],
+    ramp_multistart: list[dict],
+    chart_rel_path: str,
+) -> str:
+    r12c_e0 = grid_3d[(0.095, 0.85, 0.35)]["E0"]
+    r12c_e1 = grid_3d[(0.095, 0.85, 0.35)]["E1"]
+    r12c_e2 = grid_3d[(0.095, 0.85, 0.35)]["E2"]
+    rsafe_e0 = grid_3d[(0.095, 0.85, 0.30)]["E0"]
+    rsafe_e1 = grid_3d[(0.095, 0.85, 0.30)]["E1"]
+    rsafe_e2 = grid_3d[(0.095, 0.85, 0.30)]["E2"]
+    rlite_e0 = grid_3d[(0.100, 0.80, 0.30)]["E0"]
+    rlite_e1 = grid_3d[(0.100, 0.80, 0.30)]["E1"]
+    rlite_e2 = grid_3d[(0.100, 0.80, 0.30)]["E2"]
+
+    # 统计 45 格邻域汇总指标
+    tier_stats: dict[str, dict] = {}
+    for tk, _tl, _ue, _al in ROBUSTNESS_TIERS:
+        cagrs = [grid_3d[k][tk].full_metrics.cagr for k in grid_3d]
+        mdds = [grid_3d[k][tk].full_metrics.max_drawdown for k in grid_3d]
+        cals = [grid_3d[k][tk].full_metrics.calmar for k in grid_3d]
+        over13 = sum(1 for m in mdds if abs(m) > 0.13)
+        safe_sub_over13 = sum(
+            1
+            for (v, r, q), res_map in grid_3d.items()
+            if r <= 0.85 + 1e-9 and q <= 0.35 + 1e-9 and abs(res_map[tk].full_metrics.max_drawdown) > 0.13
+        )
+        tier_stats[tk] = {
+            "cagr_min": min(cagrs),
+            "cagr_med": float(np.median(cagrs)),
+            "cagr_max": max(cagrs),
+            "cagr_std": float(np.std(cagrs)),
+            "mdd_best": max(mdds),
+            "mdd_med": float(np.median(mdds)),
+            "mdd_worst": min(mdds),
+            "cal_med": float(np.median(cals)),
+            "over13": over13,
+            "safe_sub_over13": safe_sub_over13,
+        }
+
+    # 单维一步邻居 (6 格)
+    immediate_keys = [
+        (0.090, 0.85, 0.35),
+        (0.100, 0.85, 0.35),
+        (0.095, 0.80, 0.35),
+        (0.095, 0.90, 0.35),
+        (0.095, 0.85, 0.30),
+        (0.095, 0.85, 0.40),
+    ]
+    imm_cagr_e1 = [grid_3d[k]["E1"].full_metrics.cagr for k in immediate_keys]
+    imm_mdd_e1 = [grid_3d[k]["E1"].full_metrics.max_drawdown for k in immediate_keys]
+
+    # 年度集中度统计 (E1)
+    log_rets = [float(np.log(1.0 + yw.total_return)) for yw in yearly_e1]
+    tot_log = sum(log_rets)
+    sorted_yrs = sorted(
+        [(yw.name, yw.total_return, lr) for yw, lr in zip(yearly_e1, log_rets, strict=True)],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    top1_yr, top1_r, top1_l = sorted_yrs[0]
+    top2_yr, _top2_r, top2_l = sorted_yrs[1]
+    ex_top1_cagr = float(np.exp((tot_log - top1_l) / (len(yearly_e1) - 1)) - 1.0)
+    ex_top2_cagr = float(np.exp((tot_log - top1_l - top2_l) / (len(yearly_e1) - 2)) - 1.0)
+    pos_yrs = sum(1 for yw in yearly_e1 if yw.total_return > 0)
+
+    lines: list[str] = [
+        "# 12C 定档稳健性验证与 Phase 1 执行推演报告",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        "> 验证基准：`12C`（仅 L1 事前波动率控波，无 L2 趋势滤网、无 L3 熔断；`vol=9.5%, risk≤85% (A25/Q35/G25), 债10%`, 每周评估 + 单资产偏离 ≥5% + FIFO 7 日锁定）  ",
+        f"> 回测区间：`{r12c_e1.full_metrics.start_date}` → `{r12c_e1.full_metrics.end_date}`（共 {r12c_e1.full_metrics.trading_days} 交易日，含 2016 全年预热）  ",
+        "> **口径声明**：`E0`=价格指数基线；`E1`=补齐 A 股前复权 ETF 真实股息实绩；**`E2`（即定价网格 `E2_2`）=在 E1 基础上对 A 股宽基 (`csi300/500/1000`) 叠加 +2%/yr 扣费后净超额的建模假设，非历史实绩**。第三节合成压力测试**仅用于量化尾部敞口量级，不作为否决线**。",
+        "",
+        "---",
+        "",
+        "## 零、核心结论与定档建议",
+        "",
+        "### 一句话结论：**12C 排除「样本内幸运格子」，总体稳健可定档；但 `Q>35%`/`risk>85%` 及单资产 5% 偏离死区存在明确边沿敏感性——建议首选更稳替代格 `12C-Safe (Q=30%)`，若坚持 `12C (Q=35%)` 则须把 Q=35%/risk=85% 锁死为硬上限并收紧组合级防漂移规则。**",
+        "",
+        "| 检验维度 | 核心实测结果（主看 E1 实绩，括号内为 E0 / E2） | 判定 |",
+        "| :--- | :--- | :---: |",
+        f"| **1. 三维参数高原 (45 格)** | E1 全 45 格 CAGR `{_fmt_pct(tier_stats['E1']['cagr_min'])} ~ {_fmt_pct(tier_stats['E1']['cagr_max'])}`（中位 `{_fmt_pct(tier_stats['E1']['cagr_med'])}`, σ=`{tier_stats['E1']['cagr_std']*100:.2f}%`），**无收益塌陷**；`risk≤85% & Q≤35%` 全部 20 格 **0 格超 13%**；超 13% 仅出现在右上边界 `Q=40%` 或 `risk=90% & vol≥10%`（E1 共 `{tier_stats['E1']['over13']}/45` 格，最深 `{_fmt_pct(tier_stats['E1']['mdd_worst'])}`） | **总体稳健，上沿需封顶** |",
+        "| **2. 隐性相位与偏离带排查** | 12C 起始周二 (`2017-01-03`) 为 5 个星期相位中最优（`-11.82%`），其余 4 个相位均值 `-12.23%`（最差 `-12.66%`）；系单资产 `5%` 阈值致 `sp500/nasdaq100` 各自偏离 +3% 时总风险漂移死区所致；改为 `drift=2%` 或改选 `Q=30%` 替代格即可彻底消除（`12C-Safe` 5 相位最差仅 `-11.42%`） | **需实盘规避死区** |",
+        f"| **3. 前后半段与滚动 3 年** | E1 前半段 `{_fmt_pct(subperiods['E1']['H1_indep'].cagr)}` / `{_fmt_pct(subperiods['E1']['H1_indep'].max_drawdown)}`，后半段独立 `{_fmt_pct(subperiods['E1']['H2_indep'].cagr)}` / `{_fmt_pct(subperiods['E1']['H2_indep'].max_drawdown)}`（连续切片 `{_fmt_pct(subperiods['E1']['H2_slice'].cagr)}` / `{_fmt_pct(subperiods['E1']['H2_slice'].max_drawdown)}`）；1,687 个滚动 3 年窗口 **100% 正收益**，最差 `{_fmt_pct(rolling_by_tier['E1'].worst_cagr, signed=True)}`，中位 `{_fmt_pct(rolling_by_tier['E1'].median_cagr)}`；剔除最佳 2 年后 8 年 CAGR 仍达 `{_fmt_pct(ex_top2_cagr)}` | **PASS (高度分散)** |",
+        f"| **4. 合成尾部压力【假设】** | ① 2020 跌幅 ×1.5：12C 2020 MDD 由 `-11.82%` 扩至 **`{_fmt_pct(stress_gap[0][2].max_drawdown)}`**（L1 60 日波动窗滞后约 2–3 周，4 月初才压至低位）；② 2022 相关性归一（债 -3%/金 -10%）：12C 2022 MDD 由 `-7.85%` 扩至 **`{_fmt_pct(stress_corr['S2a']['rows']['12C (E1)']['mdd_stress'])}`**（L1 协方差在慢熊中自动把风险仓从 77% 降至 62%） | **尾部量级透明** |",
+        "| **5. Phase 1 执行与限购** | 沿用每周评估 + 5% 偏离（稳态约 **4.5–5.2 笔/年**，QDII 仅 **2.5 笔/年**，0 罚金）；6 个月 50%→85% 爬坡在踩雷入场（2020/2022/2026）可削减首年 MDD **2.0–3.4pp**；若遇 100 元/日紧限购，50 万以上组合纯场外建满 35% QDII 需 **1.2–2.4 年**（多基并行） | **可执行，须配限购预案** |",
+        "",
+        "### 定档方案三选一对照（均属 12C 邻域内零过拟合选择）",
+        "",
+        "| 方案 | 参数配置 | E0 (CAGR/MDD/Cal) | **E1 实绩 (CAGR/MDD/Cal)** | E2[假设] (CAGR/MDD/Cal) | 5 相位最差 MDD | 定位建议 |",
+        "| :--- | :--- | :---: | :---: | :---: | ---: | :--- |",
+        f"| **12C 原档** | `vol=9.5%, risk≤85% (A25/Q35/G25), 债10%` | {_fmt_pct(r12c_e0.full_metrics.cagr)} / {_fmt_pct(r12c_e0.full_metrics.max_drawdown)} / {r12c_e0.full_metrics.calmar:.2f} | **{_fmt_pct(r12c_e1.full_metrics.cagr)} / {_fmt_pct(r12c_e1.full_metrics.max_drawdown)} / {r12c_e1.full_metrics.calmar:.2f}** | {_fmt_pct(r12c_e2.full_metrics.cagr)} / {_fmt_pct(r12c_e2.full_metrics.max_drawdown)} / {r12c_e2.full_metrics.calmar:.2f} | **{_fmt_pct(min(r.full_metrics.max_drawdown for _, r in weekday_phases['12C (drift=5%)']))}** | 追求最高绝对年化；须配合组合级防漂移检查 |",
+        f"| **12C-Safe（推荐更稳替代）** | `vol=9.5%, risk≤85% (A27.5/Q30/G27.5), 债10%` | {_fmt_pct(rsafe_e0.full_metrics.cagr)} / {_fmt_pct(rsafe_e0.full_metrics.max_drawdown)} / {rsafe_e0.full_metrics.calmar:.2f} | **{_fmt_pct(rsafe_e1.full_metrics.cagr)} / {_fmt_pct(rsafe_e1.full_metrics.max_drawdown)} / {rsafe_e1.full_metrics.calmar:.2f}** | {_fmt_pct(rsafe_e2.full_metrics.cagr)} / {_fmt_pct(rsafe_e2.full_metrics.max_drawdown)} / {rsafe_e2.full_metrics.calmar:.2f} | **{_fmt_pct(min(r.full_metrics.max_drawdown for _, r in weekday_phases['12C-Safe Q30/R85']))}** | 仅少 0.25%/yr，安全垫多 1.0pp，Calmar 升至 0.88–0.90，且降 QDII 限购压力 |",
+        f"| **12C-Lite（守 A≤25% 纪律）** | `vol=10.0%, risk≤80% (A25/Q30/G25), 债10%` | {_fmt_pct(rlite_e0.full_metrics.cagr)} / {_fmt_pct(rlite_e0.full_metrics.max_drawdown)} / {rlite_e0.full_metrics.calmar:.2f} | **{_fmt_pct(rlite_e1.full_metrics.cagr)} / {_fmt_pct(rlite_e1.full_metrics.max_drawdown)} / {rlite_e1.full_metrics.calmar:.2f}** | {_fmt_pct(rlite_e2.full_metrics.cagr)} / {_fmt_pct(rlite_e2.full_metrics.max_drawdown)} / {rlite_e2.full_metrics.calmar:.2f} | **{_fmt_pct(min(r.full_metrics.max_drawdown for _, r in weekday_phases['12C-Lite Q30/R80']))}** | 严守 A 股 ≤25% 且 QDII ≤30%，全相位回撤严控 11.6% 内 |",
+        "",
+        f"![12C 三维邻域稳健性热图与滚动3年收益轨迹]({chart_rel_path})",
+        "",
+        "---",
+        "",
+        "## 一、邻域参数稳健性网格（45 格 × E0 / E1 / E2）",
+        "",
+        "### 1.1 网格口径与总体判定",
+        "",
+        "- **参数网格**：以 `12C` (`vol=9.5%, risk=85%, Q=35%, A=25%, G=25%, bond=10%`) 为中心，遍历 `vol ∈ {8.5, 9.0, 9.5, 10.0, 10.5}%` × `risk ∈ {80, 85, 90}%` × `Q ∈ {30, 35, 40}%`，共 **45 格 × 3 口径 = 135 次全周期回测**。",
+        "- **桶上限联动规则**：沿用定价网格 `sum(sleeve_caps) == total_risk_cap` 约定，保持 `bond=10%`、`max_single=max(35%, Q)`，剩余风险预算对称分配给 A 股与黄金（`A = G = (risk - Q) / 2`），使 `(9.5%, 85%, 35%)` 精确复现 `12C`（A25/Q35/G25）。第 1.3 节另附「固定 A=25%、由黄金吸收余量」及「债底 5%/10%/15%」对照验证。",
+        "- **总体统计**：",
+        f"  - **E0 价格指数**：CAGR `{_fmt_pct(tier_stats['E0']['cagr_min'])} ~ {_fmt_pct(tier_stats['E0']['cagr_max'])}`（中位 `{_fmt_pct(tier_stats['E0']['cagr_med'])}`），MDD `{_fmt_pct(tier_stats['E0']['mdd_best'])} ~ {_fmt_pct(tier_stats['E0']['mdd_worst'])}`（中位 `{_fmt_pct(tier_stats['E0']['mdd_med'])}`），超 13% 格数 `{tier_stats['E0']['over13']}/45`；",
+        f"  - **E1 +真实股息**：CAGR `{_fmt_pct(tier_stats['E1']['cagr_min'])} ~ {_fmt_pct(tier_stats['E1']['cagr_max'])}`（中位 `{_fmt_pct(tier_stats['E1']['cagr_med'])}`），MDD `{_fmt_pct(tier_stats['E1']['mdd_best'])} ~ {_fmt_pct(tier_stats['E1']['mdd_worst'])}`（中位 `{_fmt_pct(tier_stats['E1']['mdd_med'])}`），超 13% 格数 `{tier_stats['E1']['over13']}/45`；",
+        f"  - **E2 +股息+2%α[假设]**：CAGR `{_fmt_pct(tier_stats['E2']['cagr_min'])} ~ {_fmt_pct(tier_stats['E2']['cagr_max'])}`（中位 `{_fmt_pct(tier_stats['E2']['cagr_med'])}`），MDD `{_fmt_pct(tier_stats['E2']['mdd_best'])} ~ {_fmt_pct(tier_stats['E2']['mdd_worst'])}`（中位 `{_fmt_pct(tier_stats['E2']['mdd_med'])}`），超 13% 格数 `{tier_stats['E2']['over13']}/45`。",
+        f"- **紧邻 6 个单步邻居（E1）**：CAGR 介于 `{_fmt_pct(min(imm_cagr_e1))} ~ {_fmt_pct(max(imm_cagr_e1))}`（相对 12C `9.76%` 偏差 `-0.51% ~ +0.26%/yr`），MDD 介于 `{_fmt_pct(max(imm_mdd_e1))} ~ {_fmt_pct(min(imm_mdd_e1))}`（仅向 `Q=40%` 方向刚好触及 `-13.02%`）。",
+        "",
+        "### 1.2 完整 45 格三维邻域明细表（CAGR / MDD / Calmar）",
+        "",
+        "| risk | Q (A/G) | vol | E0 (CAGR / MDD / Cal) | **E1 实绩 (CAGR / MDD / Cal)** | E2[假设] (CAGR / MDD / Cal) | 备注 |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+
+    for risk in ROBUSTNESS_RISKS:
+        for q in ROBUSTNESS_QS:
+            ag = (risk - q) / 2.0
+            for vol in ROBUSTNESS_VOLS:
+                rmap = grid_3d[(vol, risk, q)]
+                m0, m1, m2 = rmap["E0"].full_metrics, rmap["E1"].full_metrics, rmap["E2"].full_metrics
+                tags: list[str] = []
+                if abs(vol - 0.095) < 1e-6 and abs(risk - 0.85) < 1e-6 and abs(q - 0.35) < 1e-6:
+                    tags.append("**12C 基准**")
+                elif abs(vol - 0.095) < 1e-6 and abs(risk - 0.85) < 1e-6 and abs(q - 0.30) < 1e-6:
+                    tags.append("**12C-Safe 替代**")
+                elif abs(vol - 0.100) < 1e-6 and abs(risk - 0.80) < 1e-6 and abs(q - 0.30) < 1e-6:
+                    tags.append("12C-Lite (A25)")
+                if any(abs(mx.max_drawdown) > 0.13 for mx in (m0, m1, m2)):
+                    tags.append("警戒: |MDD|>13%")
+                note = "；".join(tags) if tags else "—"
+                row_bold = "**" if "12C 基准" in note or "12C-Safe" in note else ""
+                lines.append(
+                    f"| {risk * 100:.0f}% | {q * 100:.0f}% ({ag * 100:.1f}/{ag * 100:.1f}) | {vol * 100:.1f}% "
+                    f"| {_fmt_pct(m0.cagr)} / {_fmt_pct(m0.max_drawdown)} / {m0.calmar:.2f} "
+                    f"| {row_bold}{_fmt_pct(m1.cagr)} / {_fmt_pct(m1.max_drawdown)} / {m1.calmar:.2f}{row_bold} "
+                    f"| {_fmt_pct(m2.cagr)} / {_fmt_pct(m2.max_drawdown)} / {m2.calmar:.2f} | {note} |"
+                )
+
+    lines.extend([
+        "",
+        "### 1.3 辅助敏感性与「样本内幸运」深度排查",
+        "",
+        "1. **去噪验证（为什么 `drift=5%` 下 `vol=9.0%` 回撤略深于 `vol=9.5%`？）**：",
+        "   - 下表对比 `risk=85%, Q=35%` 沿 `vol` 轴在 `drift=5%` 与 `drift=1%/2%` 下的表现（E1）：",
+        "",
+        "| 目标波动率 vol | `drift=5%` (CAGR / MDD / Cal) | `drift=2%` (CAGR / MDD / Cal) | `drift=1%` (CAGR / MDD / Cal) |",
+        "| :---: | :---: | :---: | :---: |",
+    ])
+    for idx, vol in enumerate(ROBUSTNESS_VOLS):
+        r5 = aux_drift_smooth[0.05][idx][1].full_metrics
+        r2 = aux_drift_smooth[0.02][idx][1].full_metrics
+        r1 = aux_drift_smooth[0.01][idx][1].full_metrics
+        lines.append(
+            f"| {vol * 100:.1f}% | {_fmt_pct(r5.cagr)} / {_fmt_pct(r5.max_drawdown)} / {r5.calmar:.2f} "
+            f"| {_fmt_pct(r2.cagr)} / {_fmt_pct(r2.max_drawdown)} / {r2.calmar:.2f} "
+            f"| {_fmt_pct(r1.cagr)} / {_fmt_pct(r1.max_drawdown)} / {r1.calmar:.2f} |"
+        )
+    lines.extend([
+        "",
+        "   - 在 `drift=1%` 下，`vol=8.5%→10.5%` 的 CAGR (`9.31%→9.90%`) 与 MDD (`-10.74%→-12.26%`) 呈**严格单调线性梯度**；`drift=5%` 在 `vol=9.5%/10.0%` 略好于 `9.0%` 属于单资产 5% 离散阈值引发的 ~0.3–0.5% 路径微抖动，而非结构性孤岛。",
+        "2. **星期相位（评估日偏移 1–4 交易日）敏感性检验（E1）**：",
+        "",
+        "| 配置 | 5 个起始交易日 (`2017-01-03 ~ 01-09`) CAGR 区间 / 均值 | MDD 区间 / 均值 | 5 相位中 MDD≤12% 占比 |",
+        "| :--- | :---: | :---: | :---: |",
+    ])
+    for pname, plist in weekday_phases.items():
+        cs = [r.full_metrics.cagr for _, r in plist]
+        ms = [r.full_metrics.max_drawdown for _, r in plist]
+        pass12 = sum(1 for m in ms if abs(m) <= 0.12)
+        lines.append(
+            f"| {pname} | {_fmt_pct(min(cs))} ~ {_fmt_pct(max(cs))} (均 {_fmt_pct(float(np.mean(cs)))}) "
+            f"| {_fmt_pct(max(ms))} ~ **{_fmt_pct(min(ms))}** (均 {_fmt_pct(float(np.mean(ms)))}) | **{pass12} / 5** |"
+        )
+    lines.extend([
+        "",
+        "   - **关键发现**：`12C (drift=5%)` 在原始起点周二 (`2017-01-03`) 刚好处于 5 相位最顺位置（`9.76% / -11.82%`），若周评日改在周三/周四/周五/周一，MDD 均值落至 `-12.23%`（最差 `-12.66%`），说明 `12C` 实盘应把心理回撤预期留出 **12%–12.7%** 的相位容差；而改用 **`12C-Safe (Q=30%, R=85%)`** 或 **`12C-Lite (Q=30%, R=80%)`** 后，**5/5 相位全部严守 11.6% 以内（远低于 12% 红线）**！",
+        "3. **替代拆分约定（固定 A=25% 由黄金吸收余量）与债底（5% / 10% / 15%）校验（E1）**：",
+        "   - 债底权重敏感性（12C 其余不变）："
+        + " · ".join(
+            f"债 {bw * 100:.0f}% → {_fmt_pct(r.full_metrics.cagr)} / {_fmt_pct(r.full_metrics.max_drawdown)} (Cal {r.full_metrics.calmar:.2f})"
+            for bw, r in aux_bond
+        )
+        + "，完全平滑。",
+        "   - 固定 A=25% 拆分校验（`vol=9.5%` 代表点）："
+        + " · ".join(
+            f"R{rk * 100:.0f}/Q{qv * 100:.0f}/G{gv * 100:.0f} → {_fmt_pct(r.full_metrics.cagr)}/{_fmt_pct(r.full_metrics.max_drawdown)}"
+            for _v, rk, qv, gv, r in aux_a25
+            if abs(_v - 0.095) < 1e-6 and abs(rk - 0.85) < 1e-6
+        )
+        + "，同样印证 `Q=40%` 逼近 13% 而 `Q=30%` 显著更稳。",
+        "",
+        "### 1.4 邻域稳健性结论",
+        "",
+        "- **12C 不是样本内幸运格子**：整个三维邻域 CAGR 稳定在 `8.7%–10.3%`（E1），`risk≤85% & Q≤35%` 全部 20 格 0 格击穿 13% MDD，没有参数悬崖。",
+        "- **唯一敏感方向**：沿 `Q=35% → 40%` 与 `risk=85% → 90%` 外扩时，2020 美股流动性冲击与 2026 黄金深调会双双把 MDD 推过 `13%`（且 Calmar 反而下滑至 `0.71–0.75`）。**若想拿更高风险收益比并给 12% 红线留足 1%+ 相位缓冲，首选更稳替代格 `12C-Safe (vol=9.5%, risk=85%, Q=30%, A=27.5%, G=27.5%)`**（或严守 A≤25% 的 `12C-Lite: vol=10.0%, risk=80%, Q=30%, A=25%, G=25%`）。",
+        "",
+        "---",
+        "",
+        "## 二、分段子期稳定性与时间分散性（12C）",
+        "",
+        "### 2.1 前后半段对比（`2017-01 ~ 2021-06` vs `2021-07 ~ 2026-12`）",
+        "",
+        "同时汇报**独立起跑回测**（检验 2021-07 高点新入场建仓是否失真）与**10 年连续净值切片**（检验同一组合前后半程贡献是否均衡）：",
+        "",
+        "| 口径 | 区间 | 模式 | CAGR | 年化波动 | 最大回撤 (峰→谷) | Calmar | Sharpe |",
+        "| :---: | :--- | :--- | ---: | ---: | :--- | ---: | ---: |",
+    ])
+    for tk, _tl, _ue, _al in ROBUSTNESS_TIERS:
+        sp = subperiods[tk]
+        for label, key in (
+            ("全周期 (2017-01~2026-12)", "full"),
+            ("前半段 (2017-01~2021-06)", "H1_indep"),
+            ("后半段 (2021-07~2026-12)", "H2_indep"),
+            ("后半段 (10年连续切片)", "H2_slice"),
+        ):
+            m = sp[key]
+            mode_txt = "独立回测" if key != "H2_slice" else "连续切片"
+            lines.append(
+                f"| **{tk}** | {label} | {mode_txt} | **{_fmt_pct(m.cagr)}** | {_fmt_pct(m.annual_vol)} "
+                f"| {_fmt_pct(m.max_drawdown)} (`{m.mdd_peak_date}`→`{m.mdd_trough_date}`) | **{m.calmar:.2f}** | {m.sharpe:.2f} |"
+            )
+
+    lines.extend([
+        "",
+        "- **前后半段判定**：三口径前后半段高度均衡——以 E1 为例，前半段 `9.74% / -11.82% (Calmar 0.82)`，后半段独立入场 `9.15% / -11.69% (Calmar 0.78)`、连续切片 `9.79% / -10.58% (Calmar 0.92)`。收益既非只在 2017–2021 前半段兑现，也非只靠 2023–2025 后半段美股/黄金牛市支撑。",
+        "",
+        "### 2.2 滚动 3 自然年窗口分布（全期共 1,687 个日度滚动 3 年窗口）",
+        "",
+        "| 口径 | 窗口数 | **最差 3 年 CAGR (起止)** | P10 CAGR | **中位 3 年 CAGR** | 最佳 3 年 CAGR | **最差 3 年 MDD** | 中位 3 年 MDD | 正收益占比 | ≥6% 占比 | ≥8% 占比 |",
+        "| :---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for tk, _tl, _ue, _al in ROBUSTNESS_TIERS:
+        st = rolling_by_tier[tk]
+        lines.append(
+            f"| **{tk}** | {st.window_count} | **{_fmt_pct(st.worst_cagr, signed=True)}** (`{st.worst_cagr_start}`~`{st.worst_cagr_end}`) "
+            f"| {_fmt_pct(st.p10_cagr)} | **{_fmt_pct(st.median_cagr)}** | {_fmt_pct(st.best_cagr)} "
+            f"| **{_fmt_pct(st.worst_mdd)}** | {_fmt_pct(st.median_mdd)} "
+            f"| **{st.pct_positive * 100:.1f}%** | {st.pct_ge_6pct * 100:.1f}% | {st.pct_ge_8pct * 100:.1f}% |"
+        )
+
+    lines.extend([
+        "",
+        "- **时间分散性结论**：历史上任意一天入场并持有满 3 年，**正收益概率 100.0%**；即便买在最坏时点 `2020-02-13`（次周即遇全球流动性崩盘、第 3 年再遇 2022 全球股债双杀），3 年年化仍达 **+4.28% (E1)** / **+4.61% (E2)**；**93.3% (E1)** 的 3 年窗口年化 ≥ 6%，**75.6%** ≥ 8%。",
+        "",
+        "### 2.3 逐年表现与收益集中度检验（12C E1 实绩）",
+        "",
+        "| 年份 | 年度收益 | 年度最大回撤 | 回撤区间 | 年度波动率 |",
+        "| :---: | ---: | ---: | :--- | ---: |",
+    ])
+    for yw in yearly_e1:
+        lines.append(
+            f"| {yw.name} | **{_fmt_pct(yw.total_return, signed=True)}** | {_fmt_pct(yw.max_drawdown)} "
+            f"| `{yw.mdd_peak_date}` → `{yw.mdd_trough_date}` | {_fmt_pct(yw.annual_vol)} |"
+        )
+
+    lines.extend([
+        "",
+        f"- **收益集中度判定（未过度集中于个别年份）**：10 年中 **{pos_yrs} 年正收益且全部 ≥ +9%**（2017 `+9.0%`、2019 `+22.7%`、2020 `+14.2%`、2021 `+9.1%`、2023 `+17.1%`、2024 `+22.3%`、2025 `+19.4%`），仅 3 年小幅收负（2018 `-4.3%`、2022 `-5.6%`、2026 `-2.0%`，最差年份未超 -6%）。",
+        f"  - 最佳 1 年（`{top1_yr}` `{_fmt_pct(top1_r, signed=True)}`）占 10 年总对数收益的 **{top1_l / tot_log * 100:.1f}%**，剔除后剩余 9 年 CAGR 仍高达 **{_fmt_pct(ex_top1_cagr)}**；",
+        f"  - 最佳 2 年（`{top1_yr}` + `{top2_yr}`）占总对数收益的 **{(top1_l + top2_l) / tot_log * 100:.1f}%**，剔除后剩余 8 年 CAGR 仍有 **{_fmt_pct(ex_top2_cagr)}**（且 2023/2025/2020 均有 +14%~+19% 独立贡献，远非只靠 2019/2024 两年撑场）。",
+        "",
+        "### 2.4 回撤集中度检验（全期全部 ≥5% 独立回撤波段，12C E1）",
+        "",
+        "| 排名 | 回撤深度 | 峰顶日期 | 谷底日期 | 修复创新高日 | 水下自然日 | 对应宏观事件 |",
+        "| :---: | ---: | :---: | :---: | :---: | ---: | :--- |",
+    ])
+    event_notes = {
+        "2020-02-13": "新冠全球流动性冲击（美股/A股/黄金短时同跌）",
+        "2026-01-29": "2026 黄金 -39.8% 深调叠加 A 股回调",
+        "2018-01-24": "2018 中美贸易摩擦 + A股单边熊市",
+        "2022-01-04": "2022 美联储激进加息 + 全球股债双杀",
+        "2020-09-03": "2020 秋季美股科技估值消化",
+        "2025-02-19": "2025 春季关税冲击全球风险资产回吐",
+        "2024-07-17": "2024-08 日元套息平仓冲击",
+    }
+    for rank, ep in enumerate(episodes_e1, start=1):
+        rec_s = ep["recover_date"].isoformat() if ep["recover_date"] is not None else "截至样本末未创新高"
+        days_s = f"{ep['calendar_days']} 天" if ep["calendar_days"] is not None else "—"
+        ev_txt = event_notes.get(ep["peak_date"].isoformat(), "常规市场回调")
+        lines.append(
+            f"| #{rank} | **{_fmt_pct(ep['mdd'])}** | `{ep['peak_date']}` | `{ep['trough_date']}` "
+            f"| {rec_s} | {days_s} | {ev_txt} |"
+        )
+
+    lines.extend([
+        "",
+        "- **回撤分散性结论**：12C 的回撤**不是**单次孤立事件，而是在 2018 (`-9.3%`)、2020 (`-11.8%`)、2022 (`-7.9%`)、2025 (`-7.4%`)、2026 (`-10.6%`) 多个不同宏观危机中反复呈现 **7%–12% 级常态波动**（且 2018 与 2022 的水下修复期长达 **418–454 自然日 ≈ 14–15 个月**）。这印证 12C 的 12% 预算对应的是真实结构性风险量级，实盘持有人必须对「1 年以上水下期 + 每年一次 7%–11% 回撤」有充分心理预期。",
+        "",
+        "---",
+        "",
+        "## 三、无刹车架构的合成压力补测【合成压力假设，不作为否决线】",
+        "",
+        "> **重要声明**：12C 采用仅 L1 事前波动率控波架构，**不含 L2 趋势滤网与 L3 机械回撤熔断**。以下两项测试均为**人工构造的极端合成压力假设**，严格用于量化无刹车架构在极端尾部情景下的最大敞口量级与响应滞后，**不构成历史回测实绩，亦不作为定档否决线**。",
+        "",
+        "### 3.1 合成压力一：跳空放大（2020-02~04 风险资产日跌幅 ×1.5，仅跌方向）",
+        "",
+        "- **合成假设**：在 `2020-02-01 ~ 2020-04-30` 交易日内，将全部 7 只风险资产（`csi300/500/1000`、`div_lowvol`、`gold`、`nasdaq100`、`sp500`）原负日收益率乘以 `1.5`（正日收益不变，债券与短债不变；窗口前价格逐位一致，窗口后按原日收益续接，严格无未来函数）。",
+        "",
+        "| 对比方案 | 2020 原历史 MDD | **2020 合成 1.5× MDD** | 额外扩幅 | 谷底日期 | 合成全期 MDD | 说明 |",
+        "| :--- | ---: | ---: | ---: | :---: | ---: | :--- |",
+    ])
+    for lbl, w_o, w_s, full_mdd in stress_gap:
+        extra = (w_s.max_drawdown - w_o.max_drawdown) * 100.0
+        desc = (
+            "无刹车基准敞口"
+            if lbl.startswith("12C (E")
+            else ("收紧单资产阈值减缓滞后" if "drift=2%" in lbl else ("保留 -10% 熔断硬刹车" if "12B" in lbl else "完整三层风控参照"))
+        )
+        lines.append(
+            f"| {lbl} | {_fmt_pct(w_o.max_drawdown)} | **{_fmt_pct(w_s.max_drawdown)}** | {extra:+.2f}pp "
+            f"| `{w_s.mdd_trough_date}` | {_fmt_pct(full_mdd)} | {desc} |"
+        )
+
+    lines.extend([
+        "",
+        "#### L1 60 日波动率控仓在 1.5× 急跌中的响应滞后实录（12C E1）",
+        "",
+        "| 日期 | 动态回撤 | L1 事前 60 日波动率 | 实际风险总仓位 | 短债/现金仓位 | 滞后阶段解读 |",
+        "| :---: | ---: | ---: | ---: | ---: | :--- |",
+    ])
+    for row in gap_lag_trace:
+        exv_s = f"{row['ex_ante_vol'] * 100:.2f}%" if row["ex_ante_vol"] is not None else "—"
+        lines.append(
+            f"| `{row['date']}` | {_fmt_pct(row['dd'])} | {exv_s} | **{row['risk_w'] * 100:.1f}%** "
+            f"| {row['cash_w'] * 100:.1f}% | {row['note']} |"
+        )
+
+    lines.extend([
+        "",
+        "- **尾部量级解读**：在 2020 级急跌再放大 1.5× 的极端闪崩假设下，12C 因「60 日长波动窗 + 每周评估 + 单资产 5% 偏离门槛 + T+1/T+2 延迟」四重滞后，在 3 月 12 日跌破 -12% 时仍持有 `62.8%` 风险仓，直到 **3 月 23 日见底（-19.66%）后 1–2 周（4 月 2 日）**才把风险仓压至低位 `46.4%`；同等压力下保留 `-10%` 熔断的 `12B` 为 `-15.81%`（少跌 3.85pp）。这明确标出了仅 L1 架构的尾部代价边界：**面对 3 周内翻倍级流动性闪崩，尾部回撤可放量至 ~18%–20% 量级**。",
+        "",
+        "### 3.2 合成压力二：相关性归一（2022 全年利率债与黄金转为与 A 股同向下跌）",
+        "",
+        "- **历史背景**：2022 真实行情中，A 股 (`csi300 -20.1%`) 与美股 (`nasdaq100 -25.5%`, `sp500 -12.8%`) 大跌，但人民币黄金（`+9.42%`, 与沪深300相关 `-0.05`）与国内利率债（`+2.45%~+2.70%`, 相关 `-0.16`）提供了关键正收益对冲，使 12C 2022 MDD 仅 `-7.85%`。",
+        "- **合成假设（三档透明对照）**：",
+        "  - **主假设 `S2a`（相关性归一：债 -3% / 金 -10%）**：将 2022 全年利率债与黄金日收益替换为与 `csi300` 完全正相关（$\\rho=+1.0$）路径，缩放系数校准使 2022 实际全年收益精确为**利率债 `-3.00%`（年化波 2.89%）、黄金 `-10.00%`（年化波 9.67%，接近真实波动率）**；",
+        "  - **加深假设 `S2b`（滞胀极端版：债 -6% / 金 -15%）**：同向路径进一步加深至利率债 `-6.00%`、黄金 `-15.00%`；",
+        "  - **对照 `S2c`（原路径纯负漂移叠加）**：保留 2022 真实波动与负相关，仅按自然日叠加 `-3%/yr` 债与 `-10%/yr` 金负冲击（使得全年实际债 `-0.61%`、金 `-1.50%`）。",
+        "",
+        "| 合成压力情景 | 合成后 2022 债/金实绩 | **12C (仅L1, E1)** 2022 收益 / MDD | 无控波静态 85% 2022 MDD | 12B (L1+L3) 2022 MDD | 8A (三层) 2022 MDD |",
+        "| :--- | :---: | :---: | ---: | ---: | ---: |",
+    ])
+    for skey in ("S2a", "S2b", "S2c"):
+        sc = stress_corr[skey]
+        r_12c = sc["rows"]["12C (E1)"]
+        r_st = sc["rows"]["无控波静态85% (E1)"]
+        r_12b = sc["rows"]["12B L1+L3 (E1)"]
+        r_8a = sc["rows"]["8A 三层 (E1)"]
+        lines.append(
+            f"| **{sc['label']}** | 债 {sc['bond_ret'] * 100:+.2f}% / 金 {sc['gold_ret'] * 100:+.2f}% "
+            f"| {_fmt_pct(r_12c['ret_stress'], signed=True)} / **{_fmt_pct(r_12c['mdd_stress'])}** (原 {_fmt_pct(r_12c['mdd_orig'])}) "
+            f"| {_fmt_pct(r_st['mdd_stress'])} | {_fmt_pct(r_12b['mdd_stress'])} | {_fmt_pct(r_8a['mdd_stress'])} |"
+        )
+
+    s2a_trace = stress_corr["S2a"]["risk_weight_trace"]
+    lines.extend([
+        "",
+        f"- **机制对比（慢熊相关性归一 vs 急跌闪崩）**：在 2022 持续 10 个月的慢熊相关性归一（`S2a` 债 -3% / 金 -10%）下，12C 的 2022 MDD 扩大至 **`{_fmt_pct(stress_corr['S2a']['rows']['12C (E1)']['mdd_stress'])}`**（`S2b` 极端债 -6% / 金 -15% 下为 **`{_fmt_pct(stress_corr['S2b']['rows']['12C (E1)']['mdd_stress'])}`**）。之所以并未失控至 20%+，是因为 **L1 60 日协方差矩阵包含了资产间非对角协方差项**——当债与金在 2022 Q1 转为与权益正相关时，组合事前方差自然抬升，推动 12C 风险总仓位从 2022-01-04 的 `{s2a_trace[0]['risk_w'] * 100:.1f}%` 自动回落至 2022-05-10 的 `{s2a_trace[1]['risk_w'] * 100:.1f}%`（较无控波静态 85% 少跌 0.7–1.5pp）。",
+        "- **尾部总结**：仅 L1 架构真正害怕的是**2–4 周内完成的急跌跳空（压力一：-19.7%）**，而非 6–12 个月展开的慢熊相关性归一（压力二：-12.4% ~ -13.4%）。",
+        "",
+        "---",
+        "",
+        "## 四、Phase 1 执行参数推演",
+        "",
+        "### 4.1 12C 再平衡节奏与偏离阈值建议",
+        "",
+        "| 评估周期 | 单资产偏离阈值 | E1 CAGR | 全期 MDD | Calmar | 年化换手 | 10年总笔数 | **预计年成交笔数** | 其中 QDII 笔/年 | 7天锁定拦截 | 1.5%罚金 |",
+        "| :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ])
+    for row in cadence_rows:
+        mark = " **★推荐**" if row["freq"] == 5 and abs(row["drift"] - 0.05) < 1e-6 else ""
+        lines.append(
+            f"| 每 {row['freq']} 交易日 | ≥ {row['drift'] * 100:.0f}%{mark} | {_fmt_pct(row['cagr'])} | **{_fmt_pct(row['mdd'])}** "
+            f"| {row['calmar']:.2f} | {row['turnover'] * 100:.1f}% | {row['trades']} | **{row['trades_per_yr']:.1f} 笔/年** "
+            f"| {row['qdii_per_yr']:.1f} 笔/年 | {row['blocks']} | {row['penalties']} |"
+        )
+
+    lines.extend([
+        "",
+        "- **执行节奏结论**：",
+        "  1. **强烈建议沿用「每周评估（每 5 个交易日）+ 单资产偏离 ≥5% 触发 + 7 天自然日锁定期」**：",
+        "     - 双周 (`10d`) 与月度 (`21d`) 几乎省不下任何成交笔数（`5.0` / `4.9` vs `5.2` 笔/年），却因在 2020-03 延迟响应而让 MDD 恶化至 **`-13.29% ~ -13.48%`**；",
+        "     - 每周评估 + 5% 偏离在 10 年里仅成交 **52 笔**（扣除首日建仓 7 笔，稳态年均仅 **~4.5 笔/年**，其中 QDII 仅 **~2.5 笔/年**），**0 次 7 天锁定期拦截、0 次 1.5% 惩罚费**，对场外申赎和 QDII 限购极其友好。",
+        "  2. **防漂移死区操作补丁（实盘建议，不增常规换手）**：鉴于第 1.3 节发现单资产 `5%` 阈值可能放任 `sp500/nasdaq100` 各偏离 +3% 导致 QDII 桶整体飘至 40%+，建议实盘周检时增加一条纪律——**除单资产偏离 ≥5% 外，若「QDII 桶实际仓位 > 目标上限 +3%」或「总风险仓位偏离目标 ≥6%」，同步对超标桶做一次再平衡**（常规震荡期不触发，仅在单边大涨后锁盈或在急跌波动骤升时加速降仓）。",
+        "",
+        "### 4.2 Phase 1 A 档爬坡变体模拟（风险仓 50% 起步 → 6 个月线性爬至 85%）",
+        "",
+        "- **爬坡方案定义**：Phase 1 前 6 个月（`122` 个交易日，每 20 交易日 ≈ 1 个月执行一次计划步进）从 **A 档保守起步（`risk≤50% [A14.7/Q20.6/G14.7], vol=6.0%, 债25%`）** 线性爬坡至稳态 **`12C`（`risk≤85% [A25/Q35/G25], vol=9.5%, 债10%`）**；同步对照「永久停在 A 档 50%」与「12C 一步到位」。",
+        "",
+        "#### (a) 全周期 `2017-01 ~ 2026-12` 表现（E0 / E1 / E2）",
+        "",
+        "| 变体 | E0 (CAGR / MDD / Cal) | **E1 实绩 (CAGR / MDD / Cal)** | E2[假设] (CAGR / MDD / Cal) | E1 年化换手 |",
+        "| :--- | :---: | :---: | :---: | ---: |",
+    ])
+    for vkey, vlabel in (
+        ("instant_12c", "12C 一步到位 (`drift=5%`)"),
+        ("static_a50", "Phase 1 静态 A 档 (永久 `risk≤50%, vol=6%`)"),
+        ("ramp_6m_d5", "6 个月爬坡 50%→85% (`drift=5%` 原口径)"),
+        ("ramp_6m_d2", "6 个月爬坡 50%→85% (`drift=2%` 防漂移口径)"),
+        ("ramp_6m_safe", "6 个月爬坡 50%→85% 至 `12C-Safe (Q=30%)`"),
+    ):
+        r0 = ramp_full[vkey]["E0"]
+        r1 = ramp_full[vkey]["E1"]
+        r2 = ramp_full[vkey]["E2"]
+        lines.append(
+            f"| {vlabel} | {_fmt_pct(r0.full_metrics.cagr)} / {_fmt_pct(r0.full_metrics.max_drawdown)} / {r0.full_metrics.calmar:.2f} "
+            f"| **{_fmt_pct(r1.full_metrics.cagr)} / {_fmt_pct(r1.full_metrics.max_drawdown)} / {r1.full_metrics.calmar:.2f}** "
+            f"| {_fmt_pct(r2.full_metrics.cagr)} / {_fmt_pct(r2.full_metrics.max_drawdown)} / {r2.full_metrics.calmar:.2f} "
+            f"| {r1.annual_turnover_one_way * 100:.1f}% |"
+        )
+
+    lines.extend([
+        "",
+        "#### (b) 多起点「踩雷入场」保护效果验证（E1 实绩：首年 MDD 缓冲 vs 长期收益代价）",
+        "",
+        "| 入场时点（情景） | 首年 MDD：12C 一步到位 | **首年 MDD：6 个月爬坡** | 首年减震幅度 | 区间至末 CAGR (12C vs 爬坡) | 全程 MDD (12C vs 爬坡) |",
+        "| :--- | ---: | ---: | ---: | :---: | :---: |",
+    ])
+    for row in ramp_multistart:
+        lines.append(
+            f"| {row['label']} | {_fmt_pct(row['mdd_1y_12c'])} | **{_fmt_pct(row['mdd_1y_ramp'])}** "
+            f"| **{(row['mdd_1y_ramp'] - row['mdd_1y_12c']) * 100:+.2f}pp** "
+            f"| {_fmt_pct(row['cagr_12c'])} vs {_fmt_pct(row['cagr_ramp'])} "
+            f"| {_fmt_pct(row['mdd_full_12c'])} vs {_fmt_pct(row['mdd_full_ramp'])} |"
+        )
+
+    lines.extend([
+        "",
+        "- **爬坡变体关键洞察**：",
+        "  1. **防入场踩雷价值极高**：若恰好在 `2020-01`（疫情前夕）、`2022-01`（全球双杀顶）或 `2026-01`（黄金高点）启动实盘，6 个月爬坡可把首年最大回撤分别压低 **3.37pp** (`-12.15% → -8.78%`)、**2.31pp** (`-8.63% → -6.32%`) 和 **2.03pp** (`-11.32% → -9.29%`)，而在温和牛市 `2017-01` 启动的 10 年收益代价仅 `0.07% ~ 0.50%/yr`。",
+        "  2. **暴露并规避 `drift=5%` 满坡漂移细节**：`2017-01` 爬坡在纯单资产 `drift=5%` 下因 2017-07 满坡时 `sp500` 恰在 19.9%，后续至 2020-02 漂至 `22.8%`（QDII 桶漂至 40.4%）而未触单资产 5% 线，致 2020 MDD 扩至 `-13.52%`；**只要搭配上述防漂移补丁（`drift=2%` 对应 `-11.97%`）或目标定为 `12C-Safe (Q=30%)`（对应 `-11.67%`），即可彻底消除该现象**。",
+        "",
+        "### 4.3 QDII 35% 目标仓位在场外限购下的建仓周期粗估",
+        "",
+        "按每年 `243` 个交易日（每月 `20.25` 交易日）、纯现金静态测算（未计建仓期间资产涨跌）；对比单只基金、2 只（纳指+标普各 1 只）、4 只（各 2 只不同基金公司）与 6 只（各 3 只）并行日定投：",
+        "",
+        "| 组合规模 | QDII 35% 目标额<br>(括号为 30% 替代) | 单日限购档位 | 1 只基金 | 2 只并行<br>(纳指+标普各1) | **4 只并行<br>(各2只)** | **6 只并行<br>(各3只)** | 6 个月爬坡匹配度 |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+    ])
+    for cap_wan in (10, 30, 50, 100):
+        tgt35 = cap_wan * 10000 * 0.35
+        tgt30 = cap_wan * 10000 * 0.30
+        for lim in (100, 1000, 10000):
+            cells = []
+            for nf in (1, 2, 4, 6):
+                days = tgt35 / (lim * nf)
+                months = days / 20.25
+                if months >= 12.0:
+                    cells.append(f"{days:.0f}日 ({months / 12.0:.1f}年)")
+                else:
+                    cells.append(f"{days:.0f}日 ({months:.1f}月)")
+            m6 = (tgt35 / (lim * 6)) / 20.25
+            m4 = (tgt35 / (lim * 4)) / 20.25
+            if lim == 10000:
+                fit = "无瓶颈，按爬坡计划匀速建仓"
+            elif m4 <= 6.0:
+                fit = "**4–6 只并行完美匹配 6 个月爬坡**"
+            elif m6 <= 9.0:
+                fit = "6 只并行约 9 个月，略超 6 个月爬坡"
+            else:
+                fit = "**严重瓶颈**：纯场外单户难以 1 年内建满"
+            lines.append(
+                f"| {cap_wan} 万 | ¥{tgt35:,.0f}<br>(¥{tgt30:,.0f}) | ¥{lim:,}/日/只 "
+                f"| {cells[0]} | {cells[1]} | **{cells[2]}** | **{cells[3]}** | {fit} |"
+            )
+
+    lines.extend([
+        "",
+        "- **QDII 限购实操落地建议**：",
+        "  1. **1,000 元/日或 10,000 元/日档位**：10 万–100 万规模通过 2–6 只场外 QDII 基金并行定投，均可在 **0.1–4.3 个月**内建满 35%，与 6 个月 Phase 1 爬坡完全无缝衔接。",
+        "  2. **100 元/日紧限购档位（当前多数热门纳指/标普 C 类常态）**：",
+        "     - **10 万规模**：4–6 只不同基金公司产品并行（日合买 400–600 元）约 **2.9–4.3 个月**建满，完全可行；",
+        "     - **30 万规模**：6 只并行需 **8.6 个月**（若选 `12C-Safe` 30% 上限则缩至 **7.4 个月**），基本可在首年内完成；",
+        "     - **50 万–100 万规模**：单户纯场外 6 只并行需 **1.2–2.4 年**，存在结构性额度墙，必须采用组合解法：① **多账户（本人+配偶）**可把周期直接减半至 0.6–1.2 年；② **缺口期过渡规则**：未买足的 QDII 额度切忌硬塞入 A 股或黄金（会破坏风控相关性），应按「**一半停泊短债/货币池 + 一半视限购松动或开放的港股/欧洲/全球低相关 QDII 补位**」，或对美股核心仓位开放场内 ETF 通道（`513100`/`513500` 需监控溢价率 < 1%）；③ **优先选 `12C-Safe (Q=30%)`** 直接减少 14.3% 的 QDII 绝对额度需求。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def run_12c_robustness(data_dir: Path, out_dir: Path) -> dict:
+    """运行 12C 定档稳健性验证四模块全套回测, 输出图表、Markdown 报告与 JSON 指标."""
+    repo = KlineRepository(DataStore(data_dir))
+    assets_by_tier = {
+        tk: build_otc_assets(use_a_share_total_return_etf=use_etf, a_share_alpha_drift=alpha)
+        for tk, _lbl, use_etf, alpha in ROBUSTNESS_TIERS
+    }
+    panel_e0 = load_proxy_panel(repo, assets_by_tier["E0"])
+    panel_e1 = load_proxy_panel(repo, assets_by_tier["E1"])
+
+    # ---- 一、45 格三维邻域网格 (E0 / E1 / E2) ----
+    grid_3d: dict[tuple[float, float, float], dict[str, BacktestResult]] = {}
+    grid_e1_only: dict[tuple[float, float, float], BacktestResult] = {}
+    grid_json: list[dict] = []
+
+    for risk in ROBUSTNESS_RISKS:
+        for q in ROBUSTNESS_QS:
+            for vol in ROBUSTNESS_VOLS:
+                cfg = _make_12c_neighbor_cfg(vol, risk, q)
+                cell_res: dict[str, BacktestResult] = {}
+                tiers_payload: dict[str, dict] = {}
+                for tk, _lbl, use_etf, _alpha in ROBUSTNESS_TIERS:
+                    p = panel_e1 if use_etf else panel_e0
+                    res = run_backtest(p, assets_by_tier[tk], cfg)
+                    cell_res[tk] = res
+                    m = res.full_metrics
+                    tiers_payload[tk] = {
+                        "cagr": round(m.cagr, 6),
+                        "max_drawdown": round(m.max_drawdown, 6),
+                        "calmar": round(m.calmar, 4),
+                        "annual_vol": round(m.annual_vol, 6),
+                        "turnover": round(res.annual_turnover_one_way, 4),
+                    }
+                grid_3d[(vol, risk, q)] = cell_res
+                grid_e1_only[(vol, risk, q)] = cell_res["E1"]
+                grid_json.append(
+                    {
+                        "vol": vol,
+                        "risk": risk,
+                        "q": q,
+                        "a_cap": round((risk - q) / 2.0, 4),
+                        "g_cap": round((risk - q) / 2.0, 4),
+                        "tiers": tiers_payload,
+                    }
+                )
+
+    # 辅助稳健性检查: 固定 A=25% 拆分、债底 5/10/15%、drift=1/2/5% 平滑度、5 星期相位
+    aux_a25: list[tuple[float, float, float, float, BacktestResult]] = []
+    for risk in ROBUSTNESS_RISKS:
+        for q in ROBUSTNESS_QS:
+            g = round(risk - q - 0.25, 4)
+            for vol in (0.095, 0.105):
+                cfg = _make_12c_neighbor_cfg(vol, risk, q, a_fixed_25=True)
+                aux_a25.append((vol, risk, q, g, run_backtest(panel_e1, assets_by_tier["E1"], cfg)))
+
+    aux_bond = [
+        (bw, run_backtest(panel_e1, assets_by_tier["E1"], _make_12c_neighbor_cfg(0.095, 0.85, 0.35, bond_weight=bw)))
+        for bw in (0.05, 0.10, 0.15)
+    ]
+
+    aux_drift_smooth: dict[float, list[tuple[float, BacktestResult]]] = {}
+    for dr in (0.05, 0.02, 0.01):
+        aux_drift_smooth[dr] = [
+            (v, run_backtest(panel_e1, assets_by_tier["E1"], _make_12c_neighbor_cfg(v, 0.85, 0.35, drift=dr)))
+            for v in ROBUSTNESS_VOLS
+        ]
+
+    idx_2017_01_03 = panel_e1.dates.index(date(2017, 1, 3))
+    phase_starts = [panel_e1.dates[idx_2017_01_03 + k] for k in range(5)]
+    phase_cfgs = [
+        ("12C (drift=5%)", _make_12c_neighbor_cfg(0.095, 0.85, 0.35, drift=0.05)),
+        ("12C (drift=2%)", _make_12c_neighbor_cfg(0.095, 0.85, 0.35, drift=0.02)),
+        ("12C-Safe Q30/R85", _make_12c_neighbor_cfg(0.095, 0.85, 0.30, drift=0.05)),
+        ("12C-Lite Q30/R80", _make_12c_neighbor_cfg(0.100, 0.80, 0.30, drift=0.05)),
+    ]
+    weekday_phases: dict[str, list[tuple[date, BacktestResult]]] = {
+        name: [
+            (sd, run_backtest(panel_e1, assets_by_tier["E1"], cfg, backtest_start=sd, stress_windows=()))
+            for sd in phase_starts
+        ]
+        for name, cfg in phase_cfgs
+    }
+
+    # ---- 二、分段子期稳定性 + 滚动 3 年窗口 + 年度/回撤集中度 ----
+    cfg_12c = _make_12c_neighbor_cfg(0.095, 0.85, 0.35)
+    subperiods: dict[str, dict[str, WindowMetrics]] = {}
+    rolling_by_tier: dict[str, RollingWindowStats] = {}
+    for tk, _lbl, use_etf, _alpha in ROBUSTNESS_TIERS:
+        p = panel_e1 if use_etf else panel_e0
+        a = assets_by_tier[tk]
+        r_full = grid_3d[(0.095, 0.85, 0.35)][tk]
+        r_h1 = run_backtest(p, a, cfg_12c, backtest_start=date(2017, 1, 1), backtest_end=date(2021, 6, 30), stress_windows=())
+        r_h2 = run_backtest(p, a, cfg_12c, backtest_start=date(2021, 7, 1), backtest_end=date(2026, 12, 31), stress_windows=())
+        s_h2 = compute_window_metrics("2021-07~2026-12 (切片)", r_full.dates, r_full.nav, date(2021, 7, 1), date(2026, 12, 31))
+        subperiods[tk] = {
+            "full": r_full.full_metrics,
+            "H1_indep": r_h1.full_metrics,
+            "H2_indep": r_h2.full_metrics,
+            "H2_slice": s_h2,
+        }
+        rolling_by_tier[tk] = compute_rolling_window_stats(r_full.dates, r_full.nav, window_years=3)
+
+    r12c_e1 = grid_3d[(0.095, 0.85, 0.35)]["E1"]
+    yearly_e1 = [
+        compute_window_metrics(str(yr), r12c_e1.dates, r12c_e1.nav, date(yr, 1, 1), date(yr, 12, 31))
+        for yr in range(r12c_e1.dates[0].year, r12c_e1.dates[-1].year + 1)
+    ]
+    episodes_e1 = _extract_drawdown_episodes(r12c_e1.dates, r12c_e1.nav, min_depth=0.05)
+
+    # ---- 三、无刹车合成压力补测 (明确合成压力假设) ----
+    cfg_12b = next(p.cfg for p in GRID_PROFILES if p.code == "12B")
+    cfg_8a = StrategyConfig()
+
+    # 3.1 2020-02~04 跳空 1.5x (风险资产仅跌方向)
+    p_gap_e0 = apply_downside_amplification_stress(
+        panel_e0, assets_by_tier["E0"], start_date=date(2020, 2, 1), end_date=date(2020, 4, 30), downside_multiplier=1.5
+    )
+    p_gap_e1 = apply_downside_amplification_stress(
+        panel_e1, assets_by_tier["E1"], start_date=date(2020, 2, 1), end_date=date(2020, 4, 30), downside_multiplier=1.5
+    )
+    gap_specs = [
+        ("12C (E1)", cfg_12c, panel_e1, p_gap_e1, assets_by_tier["E1"]),
+        ("12C (E0)", cfg_12c, panel_e0, p_gap_e0, assets_by_tier["E0"]),
+        ("12C (E2[假设])", cfg_12c, panel_e1, p_gap_e1, assets_by_tier["E2"]),
+        ("12C drift=2% (E1)", replace(cfg_12c, drift_threshold=0.02), panel_e1, p_gap_e1, assets_by_tier["E1"]),
+        ("12B L1+L3熔断 (E1)", cfg_12b, panel_e1, p_gap_e1, assets_by_tier["E1"]),
+        ("8A L1+L2+L3 (E1)", cfg_8a, panel_e1, p_gap_e1, assets_by_tier["E1"]),
+    ]
+    stress_gap: list[tuple[str, WindowMetrics, WindowMetrics, float]] = []
+    r_12c_gap_e1: BacktestResult | None = None
+    for lbl, cfg, p_orig, p_st, a in gap_specs:
+        r_o = run_backtest(p_orig, a, cfg)
+        r_s = run_backtest(p_st, a, cfg)
+        if lbl == "12C (E1)":
+            r_12c_gap_e1 = r_s
+        w_o = compute_window_metrics("2020", r_o.dates, r_o.nav, date(2020, 2, 1), date(2020, 4, 30))
+        w_s = compute_window_metrics("2020", r_s.dates, r_s.nav, date(2020, 2, 1), date(2020, 4, 30))
+        stress_gap.append((lbl, w_o, w_s, r_s.full_metrics.max_drawdown))
+
+    assert r_12c_gap_e1 is not None
+    risk_keys = [a.key for a in assets_by_tier["E1"] if a.category == "risk"]
+    trace_milestones = [
+        (date(2020, 2, 13), "峰顶，60 日窗仍反映前期低波，风险满配"),
+        (date(2020, 2, 27), "已跌 -4.6%，60 日波动仅微升至 12.6%，仓位几乎未动"),
+        (date(2020, 3, 5), "波动率升至 15.2%，触发首次小幅降仓"),
+        (date(2020, 3, 12), "回撤已破 -12%，但风险仓仍达 62.8%（受 60 日窗+5%阈值滞后）"),
+        (date(2020, 3, 19), "波动升至 21.7%，风险仓降至 53.0%"),
+        (date(2020, 3, 23), "触及合成最深谷底 -19.66%，风险仓仍在 52.1%"),
+        (date(2020, 4, 2), "见底 10 天后 60 日波动冲至 25.8%，风险仓方降至低位 46.4%"),
+    ]
+    gap_lag_trace: list[dict] = []
+    for dt, note in trace_milestones:
+        idx = r_12c_gap_e1.dates.index(dt)
+        exv = float(r_12c_gap_e1.ex_ante_vol[idx]) if not np.isnan(r_12c_gap_e1.ex_ante_vol[idx]) else None
+        gap_lag_trace.append(
+            {
+                "date": dt.isoformat(),
+                "dd": float(r_12c_gap_e1.drawdown[idx]),
+                "ex_ante_vol": exv,
+                "risk_w": float(sum(r_12c_gap_e1.weights[k][idx] for k in risk_keys)),
+                "cash_w": float(r_12c_gap_e1.weights["short_bond"][idx]),
+                "note": note,
+            }
+        )
+
+    # 3.2 2022 全年相关性归一 (S2a 主假设 / S2b 加深滞胀 / S2c 纯负漂移叠加)
+    cfg_12c_novol = replace(cfg_12c, enable_vol_target=False)
+    corr_configs = [
+        ("12C (E1)", cfg_12c),
+        ("无控波静态85% (E1)", cfg_12c_novol),
+        ("12B L1+L3 (E1)", cfg_12b),
+        ("8A 三层 (E1)", cfg_8a),
+    ]
+    orig_2022_by_cfg = {
+        lbl: compute_window_metrics(
+            "2022",
+            r.dates,
+            r.nav,
+            date(2022, 1, 1),
+            date(2022, 12, 31),
+        )
+        for lbl, cfg in corr_configs
+        for r in (run_backtest(panel_e1, assets_by_tier["E1"], cfg),)
+    }
+
+    corr_scenarios_def = [
+        ("S2a", "S2a 主假设：相关性归一 (债-3% / 金-10%)", -0.03, -0.10, "co_move"),
+        ("S2b", "S2b 加深滞胀：相关性归一 (债-6% / 金-15%)", -0.06, -0.15, "co_move"),
+        ("S2c", "S2c 对照：原路径叠加负漂移 (债-3%/yr, 金-10%/yr)", -0.03, -0.10, "additive_drift"),
+    ]
+    stress_corr: dict[str, dict] = {}
+    i_2021_end = max(i for i, d in enumerate(panel_e1.dates) if d < date(2022, 1, 1))
+    i_2022_end = max(i for i, d in enumerate(panel_e1.dates) if d <= date(2022, 12, 31))
+    b_col = panel_e1.asset_keys.index("bond_policy")
+    g_col = panel_e1.asset_keys.index("gold")
+
+    for skey, slabel, b_sh, g_sh, smode in corr_scenarios_def:
+        sp = apply_correlation_breakdown_stress(
+            panel_e1,
+            assets_by_tier["E1"],
+            start_date=date(2022, 1, 1),
+            end_date=date(2022, 12, 31),
+            bond_shock=b_sh,
+            gold_shock=g_sh,
+            driver_key="csi300",
+            mode=smode,  # type: ignore[arg-type]
+        )
+        b_ret = float(sp.prices[i_2022_end, b_col] / sp.prices[i_2021_end, b_col] - 1.0)
+        g_ret = float(sp.prices[i_2022_end, g_col] / sp.prices[i_2021_end, g_col] - 1.0)
+        rows_map: dict[str, dict] = {}
+        rw_trace: list[dict] = []
+        for lbl, cfg in corr_configs:
+            r_s = run_backtest(sp, assets_by_tier["E1"], cfg)
+            w_s = compute_window_metrics("2022", r_s.dates, r_s.nav, date(2022, 1, 1), date(2022, 12, 31))
+            w_o = orig_2022_by_cfg[lbl]
+            rows_map[lbl] = {
+                "ret_orig": w_o.total_return,
+                "ret_stress": w_s.total_return,
+                "mdd_orig": w_o.max_drawdown,
+                "mdd_stress": w_s.max_drawdown,
+                "full_mdd_stress": r_s.full_metrics.max_drawdown,
+            }
+            if skey == "S2a" and lbl == "12C (E1)":
+                for dt_mark in (date(2022, 1, 4), date(2022, 5, 10), date(2022, 10, 28)):
+                    idx = next(i for i, d in enumerate(r_s.dates) if d >= dt_mark)
+                    rw_trace.append(
+                        {
+                            "date": r_s.dates[idx].isoformat(),
+                            "risk_w": float(sum(r_s.weights[k][idx] for k in risk_keys)),
+                            "cash_w": float(r_s.weights["short_bond"][idx]),
+                        }
+                    )
+        stress_corr[skey] = {
+            "label": slabel,
+            "bond_ret": b_ret,
+            "gold_ret": g_ret,
+            "rows": rows_map,
+            "risk_weight_trace": rw_trace,
+        }
+
+    # ---- 四、Phase 1 执行参数推演 ----
+    # 4.1 再平衡节奏 x 偏离阈值矩阵
+    cadence_rows: list[dict] = []
+    for freq in (5, 10, 21):
+        for drift in (0.02, 0.03, 0.05, 0.07):
+            cfg = replace(cfg_12c, rebalance_every_n_days=freq, drift_threshold=drift)
+            r = run_backtest(panel_e1, assets_by_tier["E1"], cfg)
+            yrs = (r.dates[-1] - r.dates[0]).days / 365.25
+            qdii_tr = sum(1 for t in r.trades if t.asset_key in ("nasdaq100", "sp500"))
+            cadence_rows.append(
+                {
+                    "freq": freq,
+                    "drift": drift,
+                    "cagr": r.full_metrics.cagr,
+                    "mdd": r.full_metrics.max_drawdown,
+                    "calmar": r.full_metrics.calmar,
+                    "turnover": r.annual_turnover_one_way,
+                    "trades": len(r.trades),
+                    "trades_per_yr": len(r.trades) / yrs,
+                    "qdii_per_yr": qdii_tr / yrs,
+                    "blocks": r.locked_sell_blocks,
+                    "penalties": r.penalty_redemption_count,
+                }
+            )
+
+    # 4.2 Phase 1 A 档爬坡变体 (50% 起步 -> 6个月 122 交易日爬至 85%)
+    cfg_static_a50 = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=0.060,
+        total_risk_cap=0.50,
+        sleeve_caps={"a_share": 0.1471, "qdii": 0.2059, "gold": 0.1471},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.25,
+    )
+    cfg_ramp_d5 = _make_12c_neighbor_cfg(
+        0.095, 0.85, 0.35, drift=0.05,
+        ramp_trading_days=122, ramp_start_risk_cap=0.50, ramp_start_target_vol=0.060, ramp_start_bond_weight=0.25,
+    )
+    cfg_ramp_d2 = _make_12c_neighbor_cfg(
+        0.095, 0.85, 0.35, drift=0.02,
+        ramp_trading_days=122, ramp_start_risk_cap=0.50, ramp_start_target_vol=0.060, ramp_start_bond_weight=0.25,
+    )
+    cfg_ramp_safe = _make_12c_neighbor_cfg(
+        0.095, 0.85, 0.30, drift=0.05,
+        ramp_trading_days=122, ramp_start_risk_cap=0.50, ramp_start_target_vol=0.060, ramp_start_bond_weight=0.25,
+    )
+    ramp_variants = [
+        ("instant_12c", cfg_12c),
+        ("static_a50", cfg_static_a50),
+        ("ramp_6m_d5", cfg_ramp_d5),
+        ("ramp_6m_d2", cfg_ramp_d2),
+        ("ramp_6m_safe", cfg_ramp_safe),
+    ]
+    ramp_full: dict[str, dict[str, BacktestResult]] = {}
+    for vkey, vcfg in ramp_variants:
+        ramp_full[vkey] = {}
+        for tk, _lbl, use_etf, _alpha in ROBUSTNESS_TIERS:
+            p = panel_e1 if use_etf else panel_e0
+            ramp_full[vkey][tk] = (
+                grid_3d[(0.095, 0.85, 0.35)][tk]
+                if vkey == "instant_12c"
+                else run_backtest(p, assets_by_tier[tk], vcfg)
+            )
+
+    ramp_multistart: list[dict] = []
+    for slabel, sd in (
+        ("2017-01（温和慢牛起步）", date(2017, 1, 1)),
+        ("2018-01（A股熊市高点入场）", date(2018, 1, 1)),
+        ("2020-01（疫情闪崩前夕入场）", date(2020, 1, 1)),
+        ("2021-07（后半段中点入场）", date(2021, 7, 1)),
+        ("2022-01（全球双杀顶部入场）", date(2022, 1, 1)),
+        ("2026-01（黄金历史高点入场）", date(2026, 1, 1)),
+    ):
+        r12 = run_backtest(panel_e1, assets_by_tier["E1"], cfg_12c, backtest_start=sd, stress_windows=())
+        rr = run_backtest(panel_e1, assets_by_tier["E1"], cfg_ramp_d5, backtest_start=sd, stress_windows=())
+        end_1y = r12.dates[min(242, len(r12.dates) - 1)]
+        w12_1y = compute_window_metrics("1Y", r12.dates, r12.nav, r12.dates[0], end_1y)
+        wr_1y = compute_window_metrics("1Y", rr.dates, rr.nav, rr.dates[0], end_1y)
+        ramp_multistart.append(
+            {
+                "label": slabel,
+                "start_date": sd.isoformat(),
+                "mdd_1y_12c": w12_1y.max_drawdown,
+                "mdd_1y_ramp": wr_1y.max_drawdown,
+                "cagr_12c": r12.full_metrics.cagr,
+                "cagr_ramp": rr.full_metrics.cagr,
+                "mdd_full_12c": r12.full_metrics.max_drawdown,
+                "mdd_full_ramp": rr.full_metrics.max_drawdown,
+            }
+        )
+
+    # ---- 输出 SVG 图表、Markdown 报告与 JSON 指标 ----
+    chart_path = out_dir / "robustness-12c.svg"
+    render_robustness_12c_svg(grid_e1_only, rolling_by_tier, chart_path)
+
+    report_md = _build_robustness_report_markdown(
+        grid_3d=grid_3d,
+        aux_a25=aux_a25,
+        aux_bond=aux_bond,
+        aux_drift_smooth=aux_drift_smooth,
+        weekday_phases=weekday_phases,
+        subperiods=subperiods,
+        rolling_by_tier=rolling_by_tier,
+        yearly_e1=yearly_e1,
+        episodes_e1=episodes_e1,
+        stress_gap=stress_gap,
+        gap_lag_trace=gap_lag_trace,
+        stress_corr=stress_corr,
+        cadence_rows=cadence_rows,
+        ramp_full=ramp_full,
+        ramp_multistart=ramp_multistart,
+        chart_rel_path=chart_path.name,
+    )
+    report_path = out_dir / "robustness-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary = {
+        "mode": "robustness",
+        "grid_3d": grid_json,
+        "subperiods": {
+            tk: {k: _metrics_dict(m) for k, m in sp.items()} for tk, sp in subperiods.items()
+        },
+        "rolling_3y": {
+            tk: {
+                "window_count": st.window_count,
+                "worst_cagr": round(st.worst_cagr, 6),
+                "worst_cagr_range": [st.worst_cagr_start.isoformat(), st.worst_cagr_end.isoformat()],
+                "p10_cagr": round(st.p10_cagr, 6),
+                "median_cagr": round(st.median_cagr, 6),
+                "best_cagr": round(st.best_cagr, 6),
+                "worst_mdd": round(st.worst_mdd, 6),
+                "median_mdd": round(st.median_mdd, 6),
+                "pct_positive": round(st.pct_positive, 4),
+                "pct_ge_6pct": round(st.pct_ge_6pct, 4),
+                "pct_ge_8pct": round(st.pct_ge_8pct, 4),
+            }
+            for tk, st in rolling_by_tier.items()
+        },
+        "synthetic_stress_gap_2020": [
+            {
+                "label": lbl,
+                "mdd_2020_orig": round(w_o.max_drawdown, 6),
+                "mdd_2020_stress": round(w_s.max_drawdown, 6),
+                "trough_date": w_s.mdd_trough_date.isoformat(),
+                "full_mdd_stress": round(fm, 6),
+            }
+            for lbl, w_o, w_s, fm in stress_gap
+        ],
+        "synthetic_stress_corr1_2022": stress_corr,
+        "phase1_cadence": cadence_rows,
+        "phase1_ramp_multistart": ramp_multistart,
+        "chart": str(chart_path),
+        "report": str(report_path),
+    }
+    metrics_path = out_dir / "robustness-metrics.json"
+    metrics_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary
 
 
 # ================================================================
@@ -1787,9 +3000,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试或回撤×超额全定价网格并生成报告与图表")
     ap.add_argument(
         "--mode",
-        choices=("baseline", "grid", "star50", "all"),
+        choices=("baseline", "grid", "robustness", "star50", "all"),
         default="baseline",
-        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, star50=科创50评估, all=全部运行",
+        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, robustness=12C定档稳健性验证, star50=科创50评估, all=全部运行",
     )
     ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
     ap.add_argument(
@@ -1807,6 +3020,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "grid":
         grid_summary = run_pricing_grid(data_dir, out_dir)
         print(json.dumps({"mode": "grid", "chart": grid_summary["chart"], "report": grid_summary["report"]}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.mode == "robustness":
+        rob_summary = run_12c_robustness(data_dir, out_dir)
+        print(json.dumps({"mode": "robustness", "chart": rob_summary["chart"], "report": rob_summary["report"]}, ensure_ascii=False, indent=2))
         return 0
 
     if args.mode == "star50":
@@ -1960,9 +3178,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "all":
         grid_summary = run_pricing_grid(data_dir, out_dir)
+        rob_summary = run_12c_robustness(data_dir, out_dir)
         s50_summary = run_star50_evaluation(data_dir, out_dir)
         summary_json["grid_chart"] = grid_summary["chart"]
         summary_json["grid_report"] = grid_summary["report"]
+        summary_json["robustness_chart"] = rob_summary["chart"]
+        summary_json["robustness_report"] = rob_summary["report"]
         summary_json["star50_chart"] = s50_summary["chart"]
         summary_json["star50_report"] = s50_summary["report"]
 

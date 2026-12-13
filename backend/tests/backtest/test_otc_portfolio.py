@@ -24,9 +24,13 @@ from app.backtest.otc_portfolio import (
     ProxySegment,
     StrategyConfig,
     _sell_fifo,
+    apply_correlation_breakdown_stress,
+    apply_downside_amplification_stress,
     build_otc_assets,
     compute_layer1_target_weights,
+    compute_rolling_window_stats,
     compute_trend_multipliers,
+    resolve_ramped_config,
     run_backtest,
     splice_price_series,
 )
@@ -440,6 +444,134 @@ def test_alpha_drift_accrues_on_held_shares_without_contaminating_signals():
     assert built["div_lowvol"].annual_alpha_drift == 0.0
     assert built["gold"].annual_alpha_drift == 0.0
 
+
+def test_ramp_up_config_interpolation_and_backtest_causality():
+    """验证 Phase 1 爬坡参数严格按已运行交易日线性插值, 满期回归稳态且无未来函数."""
+    cfg = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=0.095,
+        total_risk_cap=0.85,
+        sleeve_caps={"a_share": 0.25, "qdii": 0.35, "gold": 0.25},
+        bond_base_weight=0.10,
+        ramp_trading_days=120,
+        ramp_start_risk_cap=0.50,
+        ramp_start_target_vol=0.060,
+        ramp_start_bond_weight=0.25,
+    )
+    c0 = resolve_ramped_config(cfg, 0)
+    assert c0.total_risk_cap == pytest.approx(0.50)
+    assert c0.target_vol == pytest.approx(0.060)
+    assert c0.bond_base_weight == pytest.approx(0.25)
+    assert sum(c0.sleeve_caps.values()) == pytest.approx(0.50)
+
+    c_mid = resolve_ramped_config(cfg, 60)
+    assert c_mid.total_risk_cap == pytest.approx(0.675)
+    assert c_mid.target_vol == pytest.approx(0.0775)
+    assert c_mid.bond_base_weight == pytest.approx(0.175)
+
+    c_end = resolve_ramped_config(cfg, 120)
+    assert c_end is cfg  # 满期原样返回稳态配置
+
+    # 在合成面板上验证爬坡起初风险仓明显低于一步到位, 满期后贴近稳态
+    assets = _mini_assets()
+    panel = _synthetic_panel(n=400, seed=19)
+    cfg_mini_steady = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        enable_vol_target=False,
+        total_risk_cap=0.85,
+        sleeve_caps={"a_share": 0.25, "qdii": 0.35, "gold": 0.25},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.10,
+    )
+    cfg_mini_ramp = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        enable_vol_target=False,
+        total_risk_cap=0.85,
+        sleeve_caps={"a_share": 0.25, "qdii": 0.35, "gold": 0.25},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.10,
+        ramp_trading_days=100,
+        ramp_start_risk_cap=0.50,
+        ramp_start_bond_weight=0.25,
+    )
+    r_steady = run_backtest(panel, assets, cfg_mini_steady, backtest_start=panel.dates[130], stress_windows=())
+    r_ramp = run_backtest(panel, assets, cfg_mini_ramp, backtest_start=panel.dates[130], stress_windows=())
+
+    risk_keys = ("dom_eq", "qdii_us", "gold")
+    rw_steady_d5 = sum(r_steady.weights[k][5] for k in risk_keys)
+    rw_ramp_d5 = sum(r_ramp.weights[k][5] for k in risk_keys)
+    rw_ramp_d110 = sum(r_ramp.weights[k][110] for k in risk_keys)
+    assert rw_ramp_d5 < rw_steady_d5 - 0.20  # 起步阶段风控减仓生效 (~50% vs ~85%)
+    assert rw_ramp_d110 > 0.78  # 满期后已平滑爬至 85% 稳态附近
+
+
+def test_synthetic_stress_panels_downside_and_correlation():
+    """验证跳空 1.5x 与相关性归一合成压力面板不污染窗口前价格并精确达成冲击目标."""
+    assets = _mini_assets()
+    n = 300
+    dates = _trading_calendar(date(2021, 1, 4), n)
+    prices = np.ones((n, len(assets)), dtype=np.float64)
+    # 构造确定性波动: 偶日 -2%, 奇日 +1% (整体下跌)
+    for t in range(1, n):
+        r_eq = -0.02 if t % 2 == 0 else 0.01
+        prices[t, 0] = prices[t - 1, 0] * (1.0 + r_eq)
+        prices[t, 1] = prices[t - 1, 1] * (1.0 + r_eq)
+        prices[t, 2] = prices[t - 1, 2] * (1.0 + 0.0005)  # 黄金原本微涨
+        prices[t, 3] = prices[t - 1, 3] * (1.0 + 0.0002)  # 利率债原本微涨
+        prices[t, 4] = prices[t - 1, 4] * (1.0 + 0.0001)
+    panel = PricePanel(
+        dates=dates,
+        asset_keys=[a.key for a in assets],
+        prices=prices,
+        tradable=np.ones((n, len(assets)), dtype=bool),
+    )
+
+    ws, we = dates[100], dates[200]
+    p_gap = apply_downside_amplification_stress(
+        panel, assets, start_date=ws, end_date=we, downside_multiplier=1.5
+    )
+    # 窗口前价格逐位一致
+    np.testing.assert_allclose(p_gap.prices[:100], panel.prices[:100], rtol=0, atol=1e-12)
+    # 窗口内偶日 (原 -2%) 变为 -3%, 奇日 (原 +1%) 保持 +1%, 债券不受影响
+    assert p_gap.prices[100, 0] / p_gap.prices[99, 0] - 1.0 == pytest.approx(-0.03, abs=1e-12)
+    assert p_gap.prices[101, 0] / p_gap.prices[100, 0] - 1.0 == pytest.approx(0.01, abs=1e-12)
+    np.testing.assert_allclose(p_gap.prices[:, 3], panel.prices[:, 3], rtol=0, atol=1e-12)
+
+    p_corr = apply_correlation_breakdown_stress(
+        panel,
+        assets,
+        start_date=ws,
+        end_date=we,
+        bond_shock=-0.03,
+        gold_shock=-0.10,
+        driver_key="dom_eq",
+        mode="co_move",
+    )
+    np.testing.assert_allclose(p_corr.prices[:100], panel.prices[:100], rtol=0, atol=1e-12)
+    bond_cum = p_corr.prices[200, 3] / p_corr.prices[99, 3] - 1.0
+    gold_cum = p_corr.prices[200, 2] / p_corr.prices[99, 2] - 1.0
+    assert bond_cum == pytest.approx(-0.03, abs=1e-4)
+    assert gold_cum == pytest.approx(-0.10, abs=1e-4)
+
+
+def test_rolling_window_stats_exact_calendar_span():
+    """验证精确 3 自然年滚动统计的 CAGR、MDD 与胜率计算."""
+    dates = _trading_calendar(date(2020, 1, 2), 1100)  # 约 4.2 年
+    # 恒定 10% 年化复利净值曲线
+    nav = np.array(
+        [(1.10 ** ((d - dates[0]).days / 365.25)) for d in dates],
+        dtype=np.float64,
+    )
+    stats = compute_rolling_window_stats(dates, nav, window_years=3)
+    assert stats.window_count > 200
+    assert stats.worst_cagr == pytest.approx(0.10, abs=1e-4)
+    assert stats.best_cagr == pytest.approx(0.10, abs=1e-4)
+    assert stats.worst_mdd == pytest.approx(0.0, abs=1e-12)
+    assert stats.pct_positive == 1.0
+    assert stats.pct_ge_8pct == 1.0
 
 
 def test_unlisted_mid_period_asset_pre_listing_equivalence_and_floor():
