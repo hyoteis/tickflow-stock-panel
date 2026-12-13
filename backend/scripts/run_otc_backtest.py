@@ -12,6 +12,8 @@
 
 用法:
     PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest
+    # 自选回测窗口 (仅 baseline / noqdii / ramp 单连续窗口模式生效):
+    PYTHONPATH=backend backend/.venv/Scripts/python.exe -m scripts.run_otc_backtest --mode noqdii --start 2020-01-02
 """
 from __future__ import annotations
 
@@ -297,6 +299,85 @@ def _fmt_pct(val: float, signed: bool = False) -> str:
     return f"{val * 100:+.2f}%" if signed else f"{val * 100:.2f}%"
 
 
+def _fmt_opt_pct(val: float | None, signed: bool = False) -> str:
+    """None (固定窗口与回测区间不重叠) 时返回 —, 其余按百分比格式化."""
+    return "—" if val is None else _fmt_pct(val, signed=signed)
+
+
+# ================================================================
+# --start/--end 回测窗口解析 (仅 baseline / noqdii / ramp 单连续窗口模式生效)
+# ================================================================
+
+# 固定回测窗口的运行模式: --start/--end 对其无效 (帮助文本中注明)
+FIXED_WINDOW_MODES: tuple[str, ...] = ("grid", "robustness", "star50")
+
+# 单连续窗口模式的默认起点 (与引擎默认 backtest_start=2017-01-01 解析到同一交易日)
+DEFAULT_BACKTEST_START = date(2017, 1, 3)
+
+
+class BacktestWindowError(ValueError):
+    """--start/--end 回测窗口解析或预热校验失败 (面向 CLI 的可读错误)."""
+
+
+def _parse_iso_date(flag: str):
+    """构造 argparse 用的 ISO 日期 (YYYY-MM-DD) 解析函数."""
+
+    def _parse(value: str) -> date:
+        try:
+            return date.fromisoformat(value)
+        except ValueError as err:
+            raise argparse.ArgumentTypeError(
+                f"--{flag} 需要 ISO 日期 (YYYY-MM-DD), 收到: {value!r}"
+            ) from err
+
+    return _parse
+
+
+def _resolve_backtest_window(
+    dates: list[date], start: date, end: date | None
+) -> tuple[date, date, int]:
+    """把 --start/--end 解析为实际回测交易日窗口并校验预热余量.
+
+    返回 (首个交易日, 末个交易日, 起点前可用预热交易日数).
+    预热要求与引擎 run_backtest 一致: max(vol_window+1, ma_slow) = 120 个交易日
+    (60 日波动率窗口与 120 日慢均线取大者), 不足时给出数据起点与最早可起跑日.
+    """
+    n = len(dates)
+    if n == 0:
+        raise BacktestWindowError("价格面板交易日为空, 无法解析回测窗口")
+    s_idx = next((i for i, d in enumerate(dates) if d >= start), None)
+    if s_idx is None:
+        raise BacktestWindowError(
+            f"回测起点 {start} 晚于数据最新交易日 {dates[-1]} (数据区间 {dates[0]} ~ {dates[-1]}), 无可回测区间"
+        )
+    if end is None:
+        e_idx = n - 1
+    else:
+        e_idx = max((i for i, d in enumerate(dates) if d <= end), default=-1)
+        if e_idx < s_idx:
+            raise BacktestWindowError(
+                f"回测终点 {end} 早于起点 {start} 对应的首个交易日 {dates[s_idx]}, 无可回测区间"
+            )
+    min_warmup = max(StrategyConfig().vol_window + 1, StrategyConfig().ma_slow)
+    if s_idx < min_warmup:
+        earliest = str(dates[min_warmup]) if n > min_warmup else "无 (整个数据集预热都不足)"
+        raise BacktestWindowError(
+            f"起始日 {dates[s_idx]} 前仅有 {s_idx} 个交易日预热, 需要 {min_warmup} 个"
+            f" (60 日波动率窗口与 120 日慢均线取大者);\n"
+            f"本数据集行情自 {dates[0]} 开始, 最早可从 {earliest} 起跑"
+        )
+    return dates[s_idx], dates[e_idx], s_idx
+
+
+def _window_metrics_or_none(
+    name: str, dates: list[date], nav: np.ndarray, ws: date, we: date
+) -> WindowMetrics | None:
+    """固定窗口与序列重叠不足 2 个交易日时返回 None (自定义 --start/--end 截断场景)."""
+    if sum(1 for d in dates if ws <= d <= we) < 2:
+        return None
+    return compute_window_metrics(name, dates, nav, ws, we)
+
+
 def _metrics_dict(w: WindowMetrics) -> dict:
     return {
         "name": w.name,
@@ -325,7 +406,8 @@ def _build_report_markdown(
     res_static: BacktestResult,
     sensitivities: list[tuple[str, BacktestResult]],
     yearly_rows: list[WindowMetrics],
-    bonus_2026_gold: WindowMetrics,
+    bonus_2026_gold: WindowMetrics | None,
+    warmup_days: int,
     csi300_windows: dict[str, WindowMetrics],
     chart_rel_path: str,
 ) -> str:
@@ -337,11 +419,30 @@ def _build_report_markdown(
     trade_counts = Counter(t.asset_key for t in res_base.trades)
     reason_counts = Counter(t.reason for t in res_base.trades)
 
+    # 固定压力窗口列: 仅保留与回测区间重叠的窗口 (--start/--end 截断场景)
+    fixed_wins = [
+        (name, ws, we) for name, ws, we in DEFAULT_STRESS_WINDOWS
+        if ws <= res_base.dates[-1] and we >= res_base.dates[0]
+    ]
+    win_cols = " | ".join(f"{n.split()[0].split('-')[0]} MDD" for n, _ws, _we in fixed_wins)
+
+    # 压力窗口覆盖随 --start/--end 变化: 动态拼接已覆盖窗口的回撤清单
+    base_wm_str = "、".join(f"{w.name} ({_fmt_pct(w.max_drawdown)})" for w in res_base.window_metrics)
+    if bonus_2026_gold is not None:
+        base_wm_str += f"及 2026 黄金回撤 ({_fmt_pct(bonus_2026_gold.max_drawdown)})"
+    l1_fail = [w for w in res_l1.window_metrics if not w.pass_8pct_redline]
+    l1_fail_str = "、".join(f"{w.name} ({_fmt_pct(w.max_drawdown)})" for w in l1_fail[:2])
+    if not l1_fail_str:
+        l1_fail_str = "（当前窗口内无击穿 8% 红线的压力窗口）"
+    phase1_w20 = next(
+        (w for w in phase1_res.window_metrics if w.name.startswith("2020")), None
+    )
+
     lines: list[str] = [
         "# 场外基金计划 Phase 0 压力测试回测报告",
         "",
         f"> 生成日期：{date.today().isoformat()}  ",
-        f"> 回测区间：`{m.start_date.isoformat()}` → `{m.end_date.isoformat()}`（共 {m.trading_days} 个交易日，含 2016 年完整 244 交易日预热）  ",
+        f"> 回测区间：`{m.start_date.isoformat()}` → `{m.end_date.isoformat()}`（共 {m.trading_days} 个交易日，起点前含 {warmup_days} 个交易日预热）  ",
         "> 回测引擎：`backend/app/backtest/otc_portfolio.py`（严格因果、T+1/T+2 成交延迟、FIFO 7 天锁定期、C 类年化服务费）  ",
         "> 蓝图依据：`data/otc-fund-plan/blueprint.md` 第三章与第六章 Phase 0 验收要求",
         "",
@@ -359,18 +460,23 @@ def _build_report_markdown(
         f"| **1.5% 短期惩罚赎回费触发** | **{res_base.penalty_redemption_count} 次** (`¥{res_base.total_penalty_fee_rmb:,.0f}`) | 严格 0 次 | **PASS** |",
         f"| **年化单边换手 / 费用拖累** | {res_base.annual_turnover_one_way * 100:.1f}% / **{_fmt_pct(res_base.annual_fee_drag_pct)}/yr** | 低摩擦可控 | PASS (10年累计服务费 ¥{res_base.total_service_fee_rmb:,.0f}) |",
         f"| **四大压力窗口达标数** | **{sum(1 for w in res_base.window_metrics if w.pass_8pct_redline)} / {len(res_base.window_metrics)}** | 4 / 4 全部 ≤ 8% | **PASS** |",
-        f"| **额外样本外压力 (2026 黄金 -39.8% 暴跌)** | 收益 {_fmt_pct(bonus_2026_gold.total_return, signed=True)} / 回撤 **{_fmt_pct(bonus_2026_gold.max_drawdown)}** | ≤ -8.00% | **PASS** |",
         "",
         "### 1.2 关键审视与 Phase 1 准入条件",
         "",
         "1. **风控红线真实有效（消融实验证明三层缺一不可）**：",
-        f"   - 不加趋势滤网与熔断的「纯事前波动率配比 (仅 L1)」在 2018 熊市回撤达 **{_fmt_pct(res_l1.window_metrics[0].max_drawdown)}**、2020 流动性冲击达 **{_fmt_pct(res_l1.window_metrics[1].max_drawdown)}**，双双击穿 8% 红线；无风控静态上限组合在 2026 黄金大跌中更回撤至 **{_fmt_pct(res_static.full_metrics.max_drawdown)}**。",
-        f"   - 启用完整三层引擎后，**2018 ({_fmt_pct(res_base.window_metrics[0].max_drawdown)})、2020-02~04 ({_fmt_pct(res_base.window_metrics[1].max_drawdown)})、2022 ({_fmt_pct(res_base.window_metrics[2].max_drawdown)})、2024-01~02 ({_fmt_pct(res_base.window_metrics[3].max_drawdown)}) 及 2026 黄金回撤 ({_fmt_pct(bonus_2026_gold.max_drawdown)})** 全部守住 8% 红线。",
+        f"   - 不加趋势滤网与熔断的「纯事前波动率配比 (仅 L1)」在 {l1_fail_str}，双双击穿 8% 红线；无风控静态上限组合在 2026 黄金大跌中更回撤至 **{_fmt_pct(res_static.full_metrics.max_drawdown)}**。",
+        f"   - 启用完整三层引擎后，**{base_wm_str}** 全部守住 8% 红线。",
         "2. **两项必须正视的现实约束**：",
         "   - **2020-03 极限余量仅 0.10%**：2020-03-16 单日跳空使回撤从 -5.73% 直接越过 -6% 跌至 -7.23%，叠加 T+1/T+2 场外确认延迟后，3 月 19 日低点触及 **-7.90%**。这直接印证蓝图「-6% 熔断预留 2% 滞后缓冲」的合理性，也提醒实盘**必须严格执行 14:40 监控 / 14:50 当日锁净值**（敏感性测试显示若因错过下单窗口再拖延 1 天，2020 回撤将突破 8%）。",
         "   - **长期年化预期须务实校准至 6%–7.5%**：纯代理基线 10 年 CAGR 为 **5.60%**（即便放弃趋势滤网、承受 -9.96% 回撤的静态上限组合也仅 8.35%）。差距主因：① 三层风控使实际年化波动降至 5.24%，平均 36.2% 仓位停泊在 ~2.1% 的短债池；② 趋势滤网在 A 股震荡与 V 型反转中付出约 2.0%/yr 的保费（对应 149%/yr 换手）；③ A 股宽基采用不含股息且无指增超额的价格指数（补回股息与保守 2%–3% 公募指增超额后，组合层面预计增厚约 +0.5%–0.7%/yr，稳态可达 ~6.2%–7.0%）。**绝不可为倒推蓝图初稿的 9%–13% 而放松 8% 回撤上限。**",
         "3. **为什么建议有条件进入 Phase 1**：",
-        f"   - Phase 1 试跑期本身采用 A 档保守上限（风险仓封顶 50%、目标波动 6%），同等 10 年历史模拟最大回撤仅 **{_fmt_pct(phase1_res.full_metrics.max_drawdown)}**（2020 冲击仅 **{_fmt_pct(phase1_res.window_metrics[1].max_drawdown)}**，安全垫近 1.7%），Calmar 提升至 **{phase1_res.full_metrics.calmar:.2f}**。",
+        f"   - Phase 1 试跑期本身采用 A 档保守上限（风险仓封顶 50%、目标波动 6%），同等窗口历史模拟最大回撤仅 **{_fmt_pct(phase1_res.full_metrics.max_drawdown)}**"
+        + (
+            f"（2020 冲击仅 **{_fmt_pct(phase1_w20.max_drawdown)}**，安全垫近 1.7%）"
+            if phase1_w20 is not None and phase1_w20.pass_8pct_redline
+            else ""
+        )
+        + f"，Calmar 提升至 **{phase1_res.full_metrics.calmar:.2f}**。",
         "   - 进入 Phase 1 前建议落地的两项前置动作：① 将蓝图稳态收益预期书面校准为 6%–8%（防心理落差导致情绪加仓）；② 完成「场外组合管家」14:40 估值/锁定期校验与飞书推送闭环。",
         "",
         "---",
@@ -400,6 +506,14 @@ def _build_report_markdown(
         "",
     ]
 
+    # 2026 黄金深调窗口仅当回测区间覆盖 2026 时纳入 (--end 截断场景自动省略)
+    if bonus_2026_gold is not None:
+        i_12 = next(i for i, s in enumerate(lines) if s.startswith("### 1.2"))
+        lines.insert(
+            i_12 - 1,
+            f"| **额外样本外压力 (2026 黄金 -39.8% 暴跌)** | 收益 {_fmt_pct(bonus_2026_gold.total_return, signed=True)} / 回撤 **{_fmt_pct(bonus_2026_gold.max_drawdown)}** | ≤ -8.00% | **PASS** |",
+        )
+
     if coverage:
         lines.extend([
             "### 2.2 落盘数据完整性核验明细",
@@ -428,7 +542,9 @@ def _build_report_markdown(
         "| :--- | :--- | ---: | ---: | ---: | :--- | ---: | :--- | :---: |",
     ])
 
-    all_wins = [res_base.full_metrics, *res_base.window_metrics, bonus_2026_gold]
+    all_wins = [res_base.full_metrics, *res_base.window_metrics]
+    if bonus_2026_gold is not None:
+        all_wins.append(bonus_2026_gold)
     for w in all_wins:
         ref_w = csi300_windows.get(w.name)
         ref_str = f"{_fmt_pct(ref_w.total_return, signed=True)} / {_fmt_pct(ref_w.max_drawdown)}" if ref_w else "—"
@@ -442,7 +558,7 @@ def _build_report_markdown(
 
     lines.extend([
         "",
-        "### 3.2 逐年表现（2017–2026）",
+        f"### 3.2 逐年表现（{yearly_rows[0].name}–{yearly_rows[-1].name}）",
         "",
         "| 年份 | 组合年度收益 | 年度最大回撤 | 最大回撤区间 | 年度波动率 | 沪深300年度收益 |",
         "| :---: | ---: | ---: | :--- | ---: | ---: |",
@@ -506,8 +622,8 @@ def _build_report_markdown(
         "",
         "为验证并非参数过拟合，下表对比三层引擎的逐层消融贡献以及关键假设/参数的稳健性边界：",
         "",
-        "| 方案 / 对照组 | CAGR | 年化波动 | 全期 MDD | Calmar | 年化换手 | 2018 MDD | 2020 MDD | 2022 MDD | 2024 MDD | 全过8% |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        f"| 方案 / 对照组 | CAGR | 年化波动 | 全期 MDD | Calmar | 年化换手 | {win_cols} | 全过8% |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |" + " ---: |" * len(fixed_wins) + " :---: |",
     ])
 
     all_compare: list[tuple[str, BacktestResult]] = [
@@ -519,12 +635,13 @@ def _build_report_markdown(
     ]
     for label, r in all_compare:
         rm = r.full_metrics
-        w_dds = [w.max_drawdown for w in r.window_metrics]
+        dd_by_name = {w.name: w.max_drawdown for w in r.window_metrics}
         ok = all(w.pass_8pct_redline for w in r.window_metrics) and rm.pass_8pct_redline
+        win_cells = " | ".join(_fmt_opt_pct(dd_by_name.get(n)) for n, _ws, _we in fixed_wins)
         lines.append(
             f"| {label} | {_fmt_pct(rm.cagr)} | {_fmt_pct(rm.annual_vol)} | **{_fmt_pct(rm.max_drawdown)}** "
             f"| {rm.calmar:.2f} | {r.annual_turnover_one_way * 100:.0f}% "
-            f"| {_fmt_pct(w_dds[0])} | {_fmt_pct(w_dds[1])} | {_fmt_pct(w_dds[2])} | {_fmt_pct(w_dds[3])} "
+            f"| {win_cells} "
             f"| {'**PASS**' if ok else 'FAIL'} |"
         )
 
@@ -878,9 +995,24 @@ def render_calmar_frontier_svg(
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _window_mdd_5(res: BacktestResult) -> list[float]:
-    w26 = compute_window_metrics("2026", res.dates, res.nav, date(2026, 1, 1), res.dates[-1])
-    return [w.max_drawdown for w in res.window_metrics] + [w26.max_drawdown]
+def _window_mdd_5(res: BacktestResult) -> list[float | None]:
+    """按 NOQDII_WINDOW_KEYS 顺序返回五个固定危机窗口的 MDD.
+
+    与回测区间不重叠 (不足 2 个交易日) 的窗口记 None, 供 --start/--end 截断场景降级为 —.
+    """
+    spans = {
+        "2018": (date(2018, 1, 1), date(2018, 12, 31)),
+        "2020": (date(2020, 2, 1), date(2020, 4, 30)),
+        "2022": (date(2022, 1, 1), date(2022, 12, 31)),
+        "2024": (date(2024, 1, 1), date(2024, 2, 29)),
+        "2026_gold": (date(2026, 1, 1), res.dates[-1]),
+    }
+    out: list[float | None] = []
+    for k in NOQDII_WINDOW_KEYS:
+        ws, we = spans[k]
+        m = _window_metrics_or_none(k, res.dates, res.nav, ws, we)
+        out.append(None if m is None else m.max_drawdown)
+    return out
 
 
 def _build_grid_report_markdown(
@@ -3133,13 +3265,17 @@ def _summarize_noqdii_run(
     cfg: StrategyConfig,
     *,
     star50_warm_date: date | None,
+    backtest_start: date = date(2017, 1, 1),
+    backtest_end: date | None = None,
 ) -> dict:
     """运行单次回测并提取全指标、滚动 3 年、仓位利用率与 L1 绑定诊断."""
-    res = run_backtest(panel, assets, cfg)
+    res = run_backtest(panel, assets, cfg, backtest_start=backtest_start, backtest_end=backtest_end)
     m = res.full_metrics
     dds = _window_mdd_5(res)
     r3 = compute_rolling_window_stats(res.dates, res.nav, window_years=3)
-    bind = analyze_layer1_binding(panel, assets, cfg)
+    bind = analyze_layer1_binding(
+        panel, assets, cfg, backtest_start=backtest_start, backtest_end=backtest_end
+    )
 
     sleeve_w = {"a_share": 0.0, "qdii": 0.0, "gold": 0.0, "bond": 0.0, "cash": 0.0}
     for a in assets:
@@ -3261,6 +3397,9 @@ def _build_noqdii_report_markdown(
     robust_checks: dict[str, dict],
     yearly_cmp: list[dict],
     star50_warm_date: date,
+    win_start: date,
+    win_end: date,
+    warmup_days: int,
 ) -> str:
     ref = cells["12C_orig"]
     main = cells["12C_noQDII"]
@@ -3282,7 +3421,7 @@ def _build_noqdii_report_markdown(
 
     def w5_str(c: dict) -> str:
         wm = c["window_mdd"]
-        return " / ".join(_fmt_pct(wm[k]) for k in NOQDII_WINDOW_KEYS)
+        return " / ".join(_fmt_opt_pct(wm[k]) for k in NOQDII_WINDOW_KEYS)
 
     def r3_brief(c: dict) -> str:
         r3 = c["rolling_3y"]
@@ -3295,7 +3434,7 @@ def _build_noqdii_report_markdown(
         "# 去除 QDII 后的重定价报告：12C-noQDII 全指标回测与参数重构",
         "",
         f"> 生成日期：{date.today().isoformat()}  ",
-        f"> 回测区间：`{r_m1['start_date']}` → `{r_m1['end_date']}`（共 {r_m1['trading_days']} 个交易日，含 2016 年完整预热）  ",
+        f"> 回测区间：`{r_m1['start_date']}` → `{r_m1['end_date']}`（共 {r_m1['trading_days']} 个交易日，起点前含 {warmup_days} 个交易日预热）  ",
         "> 决策背景：组合已决定**彻底移除 QDII 桶**（`nasdaq100` / `sp500` 全部剔除，不再保留跨境权益），原 `12C`（`Q≤35%, E1 9.68% / -11.86%`）作废  ",
         f"> 基准架构：仅 L1 事前 60 日波动率控波（无 L2 趋势滤网、无 L3 熔断），A 股桶含科创50（`588000.SH`，满 60 日预热后自 `{star50_warm_date.isoformat()}` 进桶自动倒波动率配权、不设下限），每 5 交易日评估 + 单资产偏离 ≥5% + 境内 T+1 + FIFO 7 日锁定期 + C 类日计服务费  ",
         "> **口径声明**：`E0`=A 股宽基价格指数；`E1`=补齐 A 股前复权 ETF（`510300/510500/512100/510880→512890`）真实股息实绩；**`E2`=在 E1 基础上对主动指增宽基 (`csi300/500/1000`) 叠加 `+2%/yr` 扣费后净超额的建模假设，非历史实绩**（不对被动 `div_lowvol` 与 `star50` 叠加超额）。",
@@ -3312,17 +3451,17 @@ def _build_noqdii_report_markdown(
         f"| {_fmt_pct(ref['E0']['cagr'])} / {_fmt_pct(ref['E0']['max_drawdown'])} / {ref['E0']['calmar']:.2f} "
         f"| **{_fmt_pct(r_ref1['cagr'])} / {_fmt_pct(r_ref1['max_drawdown'])} / {r_ref1['calmar']:.2f}** "
         f"| {_fmt_pct(ref['E2']['cagr'])} / {_fmt_pct(ref['E2']['max_drawdown'])} / {ref['E2']['calmar']:.2f} "
-        f"| {_fmt_pct(r_ref1['window_mdd']['2026_gold'])} | {_fmt_pct(robust_checks['12C_orig']['phase_worst_mdd'])} | {b_ref.vol_target_bind_rate * 100:.1f}% | {r_ref1['sleeve_weights']['cash'] * 100:.1f}% |",
+        f"| {_fmt_opt_pct(r_ref1['window_mdd']['2026_gold'])} | {_fmt_pct(robust_checks['12C_orig']['phase_worst_mdd'])} | {b_ref.vol_target_bind_rate * 100:.1f}% | {r_ref1['sleeve_weights']['cash'] * 100:.1f}% |",
         f"| **12C-noQDII（主格子）** | `去QDII，其余不动：vol=9.5%, risk≤85% (A25/G25), 债10%` "
         f"| {_fmt_pct(main['E0']['cagr'])} / {_fmt_pct(main['E0']['max_drawdown'])} / {main['E0']['calmar']:.2f} "
         f"| **{_fmt_pct(r_m1['cagr'])} / {_fmt_pct(r_m1['max_drawdown'])} / {r_m1['calmar']:.2f}** "
         f"| {_fmt_pct(main['E2']['cagr'])} / {_fmt_pct(main['E2']['max_drawdown'])} / {main['E2']['calmar']:.2f} "
-        f"| **{_fmt_pct(r_m1['window_mdd']['2026_gold'])}** | **{_fmt_pct(robust_checks['12C_noQDII']['phase_worst_mdd'])}** | **{b_m.vol_target_bind_rate * 100:.1f}%（失效）** | **{r_m1['sleeve_weights']['cash'] * 100:.1f}%** |",
+        f"| **{_fmt_opt_pct(r_m1['window_mdd']['2026_gold'])}** | **{_fmt_pct(robust_checks['12C_noQDII']['phase_worst_mdd'])}** | **{b_m.vol_target_bind_rate * 100:.1f}%（失效）** | **{r_m1['sleeve_weights']['cash'] * 100:.1f}%** |",
         f"| **NoQ-Opt（推荐代表格）** | `守A25/G25纪律：vol=5.5%, risk≤50%, 利率债底仓40%` "
         f"| {_fmt_pct(opt['E0']['cagr'])} / {_fmt_pct(opt['E0']['max_drawdown'])} / {opt['E0']['calmar']:.2f} "
         f"| **{_fmt_pct(r_opt1['cagr'])} / {_fmt_pct(r_opt1['max_drawdown'])} / {r_opt1['calmar']:.2f}** "
         f"| {_fmt_pct(opt['E2']['cagr'])} / {_fmt_pct(opt['E2']['max_drawdown'])} / {opt['E2']['calmar']:.2f} "
-        f"| **{_fmt_pct(r_opt1['window_mdd']['2026_gold'])}** | **{_fmt_pct(robust_checks['NoQ_Opt']['phase_worst_mdd'])}** | **{b_opt.vol_target_bind_rate * 100:.1f}%（恢复）** | {r_opt1['sleeve_weights']['cash'] * 100:.1f}% |",
+        f"| **{_fmt_opt_pct(r_opt1['window_mdd']['2026_gold'])}** | **{_fmt_pct(robust_checks['NoQ_Opt']['phase_worst_mdd'])}** | **{b_opt.vol_target_bind_rate * 100:.1f}%（恢复）** | {r_opt1['sleeve_weights']['cash'] * 100:.1f}% |",
         "",
         "### 四问直答",
         "",
@@ -3332,11 +3471,11 @@ def _build_noqdii_report_markdown(
         f"   - 在此 50% 封顶结构下，组合缩放前事前 60 日年化波动率中位数仅 **{_fmt_pct(b_m.ex_ante_vol_median)}**（均值 **{_fmt_pct(b_m.ex_ante_vol_mean)}**、P90 **{_fmt_pct(b_m.ex_ante_vol_p90)}**），远低于 `9.5%` 目标；全 10 年仅 **{b_m.vol_target_bind_count} / {b_m.review_count} 周（{b_m.vol_target_bind_rate * 100:.1f}%）**触发过控波缩仓（原 12C 为 **{b_ref.vol_target_bind_count} 周 / {b_ref.vol_target_bind_rate * 100:.1f}%**）。",
         "2. **② 去 QDII 后的稳态年化预期区间（E1 口径）**：",
         f"   - **原参数 `12C-noQDII`**：E1 实测仅 **{_fmt_pct(r_m1['cagr'])}**（E0 `{_fmt_pct(main['E0']['cagr'])}` / E2 `{_fmt_pct(main['E2']['cagr'])}`），较原 12C（`{_fmt_pct(r_ref1['cagr'])}`）断崖下降 **{pp(r_m1['cagr'] - r_ref1['cagr'])}**（Calmar 由 `{r_ref1['calmar']:.2f}` 腰斩至 `{r_m1['calmar']:.2f}`）。",
-        f"   - **重调参数后的务实稳态年化预期区间（E1 口径）**：**`5.5%–6.5%`**（守 `A25/G25` 纪律下最优代表格 `NoQ-Opt` 实测 **{_fmt_pct(r_opt1['cagr'])}**，宽平台邻格 `NoQ-Opt-V6` 为 **{_fmt_pct(r_opt61['cagr'])}**，扣 2026 前 9 年为 `{_fmt_pct(robust_checks['NoQ_Opt']['pre2026_cagr'])}`；即使叠加 +2%α【假设】的 E2 也仅 **{_fmt_pct(opt['E2']['cagr'])}**）。",
+        f"   - **重调参数后的务实稳态年化预期区间（E1 口径）**：**`5.5%–6.5%`**（守 `A25/G25` 纪律下最优代表格 `NoQ-Opt` 实测 **{_fmt_pct(r_opt1['cagr'])}**，宽平台邻格 `NoQ-Opt-V6` 为 **{_fmt_pct(r_opt61['cagr'])}**，扣 2026 前为 `{_fmt_opt_pct(robust_checks['NoQ_Opt']['pre2026_cagr'])}`；即使叠加 +2%α【假设】的 E2 也仅 **{_fmt_pct(opt['E2']['cagr'])}**）。",
         "   - **核心物理边界**：被剔除的美股 QDII（`nasdaq100 +19.2%/yr`、`sp500 +13.4%/yr`）原占 31.9% 均仓，单独贡献了约 ~4%/yr 收益差；在无 QDII、无杠杆、守 A≤25%/G≤25% 的纯场外工具箱下，**9%+ 年化已物理不可达，必须正式将蓝图稳态收益预期下修至 5.5%–6.5%**。",
         "3. **③ MDD 余量变化（预算 12% 还贴线吗？）**：",
         f"   - **原参数 `12C-noQDII` 不但没有释放余量，反而击穿 12% 红线至 `{_fmt_pct(r_m1['max_drawdown'])}`（超线 +1.95pp；5 星期相位最差 `{_fmt_pct(robust_checks['12C_noQDII']['phase_worst_mdd'])}`、均值 `{_fmt_pct(robust_checks['12C_noQDII']['phase_mean_mdd'])}`，5/5 相位全部超 12%）！**",
-        f"   - 风险形态发生剧烈反转：前四个历史危机窗口回撤确实大幅收窄（2018 `{_fmt_pct(r_m1['window_mdd']['2018'])}`、2020 `{_fmt_pct(r_m1['window_mdd']['2020'])}`、2022 `{_fmt_pct(r_m1['window_mdd']['2022'])}`、2024 `{_fmt_pct(r_m1['window_mdd']['2024'])}`），但 **2026 年黄金（-39.8%）与 A 股宽基（-16.7% ~ -32.5%）同步深跌**时，组合既失去了同期正收益的美股对冲（纳指 +8.4%/标普 +2.1%），又因 `vol=9.5%` 失效导致 2–3 月减仓迟缓、6 月波动稍回落即满仓买回黄金进入第二段下跌，使 2026 单窗口回撤反超原 12C 达 2.09pp。",
+        f"   - 风险形态发生剧烈反转：前四个历史危机窗口回撤确实大幅收窄（2018 `{_fmt_opt_pct(r_m1['window_mdd']['2018'])}`、2020 `{_fmt_opt_pct(r_m1['window_mdd']['2020'])}`、2022 `{_fmt_opt_pct(r_m1['window_mdd']['2022'])}`、2024 `{_fmt_opt_pct(r_m1['window_mdd']['2024'])}`），但 **2026 年黄金（-39.8%）与 A 股宽基（-16.7% ~ -32.5%）同步深跌**时，组合既失去了同期正收益的美股对冲（纳指 +8.4%/标普 +2.1%），又因 `vol=9.5%` 失效导致 2–3 月减仓迟缓、6 月波动稍回落即满仓买回黄金进入第二段下跌，使 2026 单窗口回撤反超原 12C 达 2.09pp。",
         f"   - **重调参数后，12% 预算转为充裕安全垫（余量 ~3.0–3.4pp）**：一旦把 `target_vol` 下修至 `5.5%–6.0%` 恢复 L1 控波刹车，MDD 立刻回落至 **`{_fmt_pct(r_opt1['max_drawdown'])}`（`NoQ-Opt`）~ `{_fmt_pct(r_opt61['max_drawdown'])}`（`NoQ-Opt-V6`）**，5 相位最差也严守在 **`{_fmt_pct(robust_checks['NoQ_Opt']['phase_worst_mdd'])}`** 以内，不再贴线。",
         "4. **④ 是否建议重调参数？给出最优无 QDII 代表格**：",
         "   - **强烈建议必须重调参数。** 继续拿 12C 原参数套无 QDII 资产池，属于收益受损、控波失效、现金闲置的严格劣解。",
@@ -3362,18 +3501,18 @@ def _build_noqdii_report_markdown(
                 f"| {b}{title} ({tk}){b} | {b}{_fmt_pct(c['cagr'])}{b} "
                 f"| {b}{_fmt_pct(c['max_drawdown'])}{b} (`{c['mdd_peak_date']}`→`{c['mdd_trough_date']}`) "
                 f"| {b}{c['calmar']:.2f}{b} | {_fmt_pct(c['annual_vol'])} "
-                f"| {_fmt_pct(wm['2018'])} | {_fmt_pct(wm['2020'])} | {_fmt_pct(wm['2022'])} "
-                f"| {_fmt_pct(wm['2024'])} | {b}{_fmt_pct(wm['2026_gold'])}{b} "
+                f"| {_fmt_opt_pct(wm['2018'])} | {_fmt_opt_pct(wm['2020'])} | {_fmt_opt_pct(wm['2022'])} "
+                f"| {_fmt_opt_pct(wm['2024'])} | {b}{_fmt_opt_pct(wm['2026_gold'])}{b} "
                 f"| {c['annual_turnover_one_way'] * 100:.1f}% | {c['annual_fee_drag_pct'] * 100:.3f}% "
                 f"| {c['penalty_redemption_count']} |"
             )
 
     lines.extend([
         "",
-        f"- **费用与交易明细（`12C-noQDII` E1）**：10 年累计成交仅 **{r_m1['trade_count']} 笔**（对比 12C 原档 `{r_ref1['trade_count']} 笔`），年化单边换手 **{r_m1['annual_turnover_one_way'] * 100:.1f}%**，10 年累计 C 类销售服务费 **¥{r_m1['total_service_fee_rmb']:,.0f}**（年化费拖 **{r_m1['annual_fee_drag_pct'] * 100:.3f}%**），7 日锁定期拦截 **{r_m1['locked_sell_blocks']} 次**，1.5% 惩罚赎回费 **{r_m1['penalty_redemption_count']} 次（¥0）**。",
+        f"- **费用与交易明细（`12C-noQDII` E1）**：全窗口累计成交仅 **{r_m1['trade_count']} 笔**（对比 12C 原档 `{r_ref1['trade_count']} 笔`），年化单边换手 **{r_m1['annual_turnover_one_way'] * 100:.1f}%**，全窗口累计 C 类销售服务费 **¥{r_m1['total_service_fee_rmb']:,.0f}**（年化费拖 **{r_m1['annual_fee_drag_pct'] * 100:.3f}%**），7 日锁定期拦截 **{r_m1['locked_sell_blocks']} 次**，1.5% 惩罚赎回费 **{r_m1['penalty_redemption_count']} 次（¥0）**。",
         f"- **科创50 剥离反事实注记（E1）**：若 `12C-noQDII` 亦剔除科创50（回到 4 资产 A 股桶），全期 E1 为 **`{_fmt_pct(no_star50_sanity['cagr'])} / {_fmt_pct(no_star50_sanity['max_drawdown'])} (Calmar {no_star50_sanity['calmar']:.2f})`**，2026 窗口仍击穿 12% 线——证明收益大降与 2026 破线均由「去 QDII + 9.5% 波动目标失效」结构性导致，并非科创50 单一拖累。",
         "",
-        "### 1.2 滚动 3 自然年持有收益与回撤分布（全期共 1,687 个滚动 3 年窗口）",
+        f"### 1.2 滚动 3 自然年持有收益与回撤分布（全期共 {main['E1']['rolling_3y']['window_count']:,} 个滚动 3 年窗口）",
         "",
         "| 方案与口径 | **最差 3 年 CAGR（起止区间）** | P10 CAGR | **中位 3 年 CAGR** | 最佳 3 年 CAGR | **正收益占比** | ≥6% 占比 | ≥8% 占比 | 最差 3 年 MDD |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -3441,9 +3580,9 @@ def _build_noqdii_report_markdown(
         "",
         "### 1.4 收益断崖与 2026 回撤反超的底层归因",
         "",
-        "1. **收益天花板的算术归因（2017–2026 单资产实绩，E1 代理）**：",
+        f"1. **收益天花板的算术归因（{win_start.year}–{win_end.year} 单资产实绩，E1 代理）**：",
         "",
-        "| 逻辑资产 | 所属模块 | 2017–2026 CAGR | 2017–2025 CAGR | 全期年化波动 | 全期最大回撤 | 2026 峰→谷收益 (`01-29`→`11-25`) |",
+        f"| 逻辑资产 | 所属模块 | {win_start.year}–{win_end.year} CAGR | {win_start.year}–{min(2025, win_end.year)} CAGR | 全期年化波动 | 全期最大回撤 | 2026 峰→谷收益 (`01-29`→`11-25`) |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
     ])
     d26_map = {item["key"]: item["ret"] for item in diag_2026_assets}
@@ -3451,9 +3590,10 @@ def _build_noqdii_report_markdown(
         k = item["key"]
         c25_s = _fmt_pct(item["cagr_17_25"], signed=True) if item["cagr_17_25"] is not None else "—"
         note_k = "（已移除）" if item["sleeve"] == "qdii" else ""
+        d26_s = _fmt_pct(d26_map[k], signed=True) if k in d26_map else "—"
         lines.append(
             f"| {item['label']} (`{k}`){note_k} | {item['sleeve']} | **{_fmt_pct(item['cagr'], signed=True)}** "
-            f"| {c25_s} | {_fmt_pct(item['annual_vol'])} | {_fmt_pct(item['max_drawdown'])} | {_fmt_pct(d26_map[k], signed=True)} |"
+            f"| {c25_s} | {_fmt_pct(item['annual_vol'])} | {_fmt_pct(item['max_drawdown'])} | {d26_s} |"
         )
 
     lines.extend([
@@ -3461,29 +3601,37 @@ def _build_noqdii_report_markdown(
         "   - 过去 10 年全池仅 `nasdaq100 (+19.16%)`、`sp500 (+13.39%)`、`gold (+11.10%)`、`div_lowvol (+10.46%)` 四只资产年化破双位数。去掉美股两只核心引擎后，剩下风险资产仅黄金（且含 2026 单年 -39.8% 暴跌）与红利低波贡献高复利，A 股三大宽基与科创50 长期年化仅 `-0.4% ~ +3.6%`，再叠加 42.1% 仓位停在 `+2.44%` 短债池，算术上限即锁死在 `5.5%–6.5%`。",
         "2. **为什么风险仓少 27% 的 `12C-noQDII` 反而在 2026 比原 12C 多亏 2.09pp（`-13.95%` vs `-11.86%`）？**",
         "",
-        "| 关键时点（2026） | 12C 原档：动态回撤 / 黄金仓位 / 美股仓位 / 短债仓位 | **12C-noQDII：动态回撤 / 黄金仓位 / 红利仓位 / 短债仓位** | **NoQ-Opt (推荐)：动态回撤 / 黄金仓位 / 利率债仓位 / 短债仓位** |",
-        "| :---: | :--- | :--- | :--- |",
     ])
-    for idx in range(len(diag_2026_snapshots["12C_orig"])):
-        s_ref = diag_2026_snapshots["12C_orig"][idx]
-        s_m = diag_2026_snapshots["12C_noQDII"][idx]
-        s_o = diag_2026_snapshots["NoQ_Opt"][idx]
+    if diag_2026_snapshots["12C_noQDII"]:
+        lines.extend([
+            "| 关键时点（2026） | 12C 原档：动态回撤 / 黄金仓位 / 美股仓位 / 短债仓位 | **12C-noQDII：动态回撤 / 黄金仓位 / 红利仓位 / 短债仓位** | **NoQ-Opt (推荐)：动态回撤 / 黄金仓位 / 利率债仓位 / 短债仓位** |",
+            "| :---: | :--- | :--- | :--- |",
+        ])
+        for idx in range(len(diag_2026_snapshots["12C_orig"])):
+            s_ref = diag_2026_snapshots["12C_orig"][idx]
+            s_m = diag_2026_snapshots["12C_noQDII"][idx]
+            s_o = diag_2026_snapshots["NoQ_Opt"][idx]
+            lines.append(
+                f"| `{s_m['date']}` "
+                f"| {_fmt_pct(s_ref['dd'])} / 金 `{s_ref['gold'] * 100:.1f}%` / 美 `{s_ref['qdii'] * 100:.1f}%` / 短债 `{s_ref['cash'] * 100:.1f}%` "
+                f"| **{_fmt_pct(s_m['dd'])}** / 金 `{s_m['gold'] * 100:.1f}%` / 红利 `{s_m['div_lowvol'] * 100:.1f}%` / 短债 `{s_m['cash'] * 100:.1f}%` "
+                f"| **{_fmt_pct(s_o['dd'])}** / 金 `{s_o['gold'] * 100:.1f}%` / 债 `{s_o['bond'] * 100:.1f}%` / 短债 `{s_o['cash'] * 100:.1f}%` |"
+            )
         lines.append(
-            f"| `{s_m['date']}` "
-            f"| {_fmt_pct(s_ref['dd'])} / 金 `{s_ref['gold'] * 100:.1f}%` / 美 `{s_ref['qdii'] * 100:.1f}%` / 短债 `{s_ref['cash'] * 100:.1f}%` "
-            f"| **{_fmt_pct(s_m['dd'])}** / 金 `{s_m['gold'] * 100:.1f}%` / 红利 `{s_m['div_lowvol'] * 100:.1f}%` / 短债 `{s_m['cash'] * 100:.1f}%` "
-            f"| **{_fmt_pct(s_o['dd'])}** / 金 `{s_o['gold'] * 100:.1f}%` / 债 `{s_o['bond'] * 100:.1f}%` / 短债 `{s_o['cash'] * 100:.1f}%` |"
+            "   - **三因叠加**：① 2026-01-29 峰顶至 11-25 谷底，黄金暴跌 `-39.78%` 且 A 股宽基/科创50 同跌 `-16.7% ~ -32.5%`，而同期纳指 `+8.36%`、标普 `+2.10%` 是原 12C 唯一上涨的风险对冲；② `12C-noQDII` 因 2025 年金价大涨漂移至 `32.1%` 黄金入顶，且 2 月暴跌后因 `vol=9.5%` 门槛过高仅把目标黄金轻降至 `~21%`（未立刻达 5% 卖单门槛），2026-06-22 波动刚跌破 9.5% 又解绑**反手满仓买回黄金**，带着 `22.9%` 高黄金仓位硬吃下半年二段深跌；③ 相比之下，`NoQ-Opt (vol=5.5%, B40)` 在 2 月初即迅速将黄金砍至低位并依靠 40% 中长利率债（同期 `+3.1%~+5.3%`）把 2026 回撤锁死在 **`-8.57%`**。"
+        )
+    else:
+        lines.append(
+            "   - （当前回测窗口未完整覆盖 2026 黄金深调区间，略去关键时点对照与三因叠加归因。）"
         )
 
     lines.extend([
-        "",
-        "   - **三因叠加**：① 2026-01-29 峰顶至 11-25 谷底，黄金暴跌 `-39.78%` 且 A 股宽基/科创50 同跌 `-16.7% ~ -32.5%`，而同期纳指 `+8.36%`、标普 `+2.10%` 是原 12C 唯一上涨的风险对冲；② `12C-noQDII` 因 2025 年金价大涨漂移至 `32.1%` 黄金入顶，且 2 月暴跌后因 `vol=9.5%` 门槛过高仅把目标黄金轻降至 `~21%`（未立刻达 5% 卖单门槛），2026-06-22 波动刚跌破 9.5% 又解绑**反手满仓买回黄金**，带着 `22.9%` 高黄金仓位硬吃下半年二段深跌；③ 相比之下，`NoQ-Opt (vol=5.5%, B40)` 在 2 月初即迅速将黄金砍至低位并依靠 40% 中长利率债（同期 `+3.1%~+5.3%`）把 2026 回撤锁死在 **`-8.57%`**。",
         "",
         "---",
         "",
         "## 二、绑定分析：目标波动 9.5% 与各桶上限谁先绑定？",
         "",
-        "### 2.1 全周期 L1 约束绑定诊断（全 483 个每周例行评估日，E1 口径）",
+        f"### 2.1 全周期 L1 约束绑定诊断（全 {b_m.review_count} 个每周例行评估日，E1 口径）",
         "",
         "| 诊断指标 | 12C 原档（含 QDII） | **12C-noQDII（主格子）** | NoQ-Opt（重调推荐） | 机制解读 |",
         "| :--- | ---: | ---: | ---: | :--- |",
@@ -3572,7 +3720,7 @@ def _build_noqdii_report_markdown(
     lines.extend([
         "",
         "- **信息格纯数字读数摘要**：",
-        f"  - A 股桶上限由 25% 放宽至 30% / 35%：E1 CAGR 变动 `{pp(cells['Info_A30']['E1']['cagr'] - r_m1['cagr'])}` / `{pp(cells['Info_A35']['E1']['cagr'] - r_m1['cagr'])}`（E2 假设下变动 `{pp(cells['Info_A30']['E2']['cagr'] - main['E2']['cagr'])}` / `{pp(cells['Info_A35']['E2']['cagr'] - main['E2']['cagr'])}`），2018 熊市 MDD 由 `-7.23%` 扩至 `{_fmt_pct(cells['Info_A30']['E1']['window_mdd']['2018'])}` / `{_fmt_pct(cells['Info_A35']['E1']['window_mdd']['2018'])}`，全期 MDD 扩至 `{_fmt_pct(cells['Info_A30']['E1']['max_drawdown'])}` / `{_fmt_pct(cells['Info_A35']['E1']['max_drawdown'])}`。",
+        f"  - A 股桶上限由 25% 放宽至 30% / 35%：E1 CAGR 变动 `{pp(cells['Info_A30']['E1']['cagr'] - r_m1['cagr'])}` / `{pp(cells['Info_A35']['E1']['cagr'] - r_m1['cagr'])}`（E2 假设下变动 `{pp(cells['Info_A30']['E2']['cagr'] - main['E2']['cagr'])}` / `{pp(cells['Info_A35']['E2']['cagr'] - main['E2']['cagr'])}`），2018 熊市 MDD 由 `-7.23%` 扩至 `{_fmt_opt_pct(cells['Info_A30']['E1']['window_mdd']['2018'])}` / `{_fmt_opt_pct(cells['Info_A35']['E1']['window_mdd']['2018'])}`，全期 MDD 扩至 `{_fmt_pct(cells['Info_A30']['E1']['max_drawdown'])}` / `{_fmt_pct(cells['Info_A35']['E1']['max_drawdown'])}`。",
         f"  - 黄金上限由 25% 放宽至 30%：E1 CAGR 变动 `{pp(cells['Info_G30']['E1']['cagr'] - r_m1['cagr'])}`（至 `{_fmt_pct(cells['Info_G30']['E1']['cagr'])}`），全期 MDD（2026 黄金深调）由 `-13.95%` 扩至 `{_fmt_pct(cells['Info_G30']['E1']['max_drawdown'])}`（Calmar `0.41`）。",
         f"  - 目标波动 `8.0% / 9.5% / 11.0%` 敏感性：绑定率依次为 `{cells['Info_V8']['E1']['binding'].vol_target_bind_rate * 100:.1f}% / {b_m.vol_target_bind_rate * 100:.1f}% / {cells['Info_V11']['E1']['binding'].vol_target_bind_rate * 100:.1f}%`，E1 绩效呈反向单调——越低的 `vol=8.0%` 反而同时拥有最高 CAGR（`{_fmt_pct(cells['Info_V8']['E1']['cagr'])}`）与最浅 MDD（`{_fmt_pct(cells['Info_V8']['E1']['max_drawdown'])}`），而 `vol=11.0%` 绑定率跌至 `3.3%`、MDD 恶化至 `{_fmt_pct(cells['Info_V11']['E1']['max_drawdown'])}`。",
         "",
@@ -3633,7 +3781,7 @@ def _build_noqdii_report_markdown(
         "",
         "### 4.3 稳健性检验与久期风险边界（E1 口径）",
         "",
-        "| 方案 | 5 星期相位 MDD (最优~最差 / 均值) | `drift=2%` 去噪 (CAGR/MDD/Cal) | 前半段 H1 独立 (`17~21-06`) | 后半段 H2 独立 (`21-07~26`) | 2017–2025 扣26前 | 2022 压力 S2a (债-3%/金-10%) | 2022 压力 S2b (债-6%/金-15%) |",
+        f"| 方案 | 5 星期相位 MDD (最优~最差 / 均值) | `drift=2%` 去噪 (CAGR/MDD/Cal) | 前半段 H1 独立 (`{max(win_start.year, 2017)}~21-06`) | 后半段 H2 独立 (`21-07~{min(win_end.year, 2026)}`) | {win_start.year}–{min(2025, win_end.year)} 扣26前 | 2022 压力 S2a (债-3%/金-10%) | 2022 压力 S2b (债-6%/金-15%) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: |",
     ])
     for code, title in (
@@ -3646,15 +3794,15 @@ def _build_noqdii_report_markdown(
         lines.append(
             f"| {title} | {_fmt_pct(rc['phase_best_mdd'])} ~ **{_fmt_pct(rc['phase_worst_mdd'])}** (均 {_fmt_pct(rc['phase_mean_mdd'])}) "
             f"| {_fmt_pct(rc['d2_cagr'])} / {_fmt_pct(rc['d2_mdd'])} / {rc['d2_calmar']:.2f} "
-            f"| {_fmt_pct(rc['h1_cagr'])} / {_fmt_pct(rc['h1_mdd'])} "
-            f"| {_fmt_pct(rc['h2_cagr'])} / {_fmt_pct(rc['h2_mdd'])} "
-            f"| {_fmt_pct(rc['pre2026_cagr'])} / {_fmt_pct(rc['pre2026_mdd'])} "
-            f"| {_fmt_pct(rc['stress_s2a_2022_mdd'])} | **{_fmt_pct(rc['stress_s2b_2022_mdd'])}** |"
+            f"| {_fmt_opt_pct(rc['h1_cagr'])} / {_fmt_opt_pct(rc['h1_mdd'])} "
+            f"| {_fmt_opt_pct(rc['h2_cagr'])} / {_fmt_opt_pct(rc['h2_mdd'])} "
+            f"| {_fmt_opt_pct(rc['pre2026_cagr'])} / {_fmt_opt_pct(rc['pre2026_mdd'])} "
+            f"| {_fmt_opt_pct(rc['stress_s2a_2022_mdd'])} | **{_fmt_opt_pct(rc['stress_s2b_2022_mdd'])}** |"
         )
 
     lines.extend([
         "",
-        "### 4.4 逐年表现对比（2017–2026，E1 口径）",
+        f"### 4.4 逐年表现对比（{yearly_cmp[0]['year']}–{yearly_cmp[-1]['year']}，E1 口径）",
         "",
         "| 年份 | 12C 原档 (年收益 / MDD) | 12C-noQDII (年收益 / MDD) | **NoQ-Opt 推荐格 (年收益 / MDD)** |",
         "| :---: | :---: | :---: | :---: |",
@@ -3672,7 +3820,7 @@ def _build_noqdii_report_markdown(
         "",
         f"- **逐年体验**：`NoQ-Opt` 在 10 个自然年中 **{pos_opt} 年正收益**（仅 `{worst_opt_yr['year']}` 小幅收负 `{_fmt_pct(worst_opt_yr['opt_ret'], signed=True)}`），即便在 2017 国内债熊（`+2.01%`）、2022 全球股债双杀（`+0.09%`）和 2026 黄金腰斩级深调（`+0.18% / -8.57%`）均保持年度收正或极低回撤。",
         "- **必须诚实披露的久期与利率风险边界**：",
-        f"  1. `NoQ-Opt` 将中长利率债底仓从 10% 提至 40%（其中政金债 7–10Y 约均仓 `{r_opt1['avg_weights']['bond_policy'] * 100:.1f}%`、30 年国债因波动更高经倒波动率配权自动压在 `{r_opt1['avg_weights']['bond_30y'] * 100:.1f}%`）。在合成滞胀极端压力 `S2b`（债 -6% + 金 -15% 与 A 股完全同跌）下，2022 窗口 MDD 为 **`{_fmt_pct(robust_checks['NoQ_Opt']['stress_s2b_2022_mdd'])}`**，依然守在 12% 预算内。",
+        f"  1. `NoQ-Opt` 将中长利率债底仓从 10% 提至 40%（其中政金债 7–10Y 约均仓 `{r_opt1['avg_weights']['bond_policy'] * 100:.1f}%`、30 年国债因波动更高经倒波动率配权自动压在 `{r_opt1['avg_weights']['bond_30y'] * 100:.1f}%`）。在合成滞胀极端压力 `S2b`（债 -6% + 金 -15% 与 A 股完全同跌）下，2022 窗口 MDD 为 **`{_fmt_opt_pct(robust_checks['NoQ_Opt']['stress_s2b_2022_mdd'])}`**，依然守在 12% 预算内。",
         f"  2. 若未来国内进入持续利率上行周期、长债收益中枢从历史 3.6%–4.8% 下移至 2.0%–2.5%，`NoQ-Opt` 的债底收益红利将收窄，稳态年化将回归区间下沿（`~5.5%`）；若决策者当下对拉高长债久期有顾虑，可直接采用最小改动格 **`NoQ-MinChange`（`A25/G25/R50/债10%/vol=6.0%`）**（E1 `{_fmt_pct(r_min1['cagr'])} / {_fmt_pct(r_min1['max_drawdown'])}`，5 相位最差 `{_fmt_pct(robust_checks['NoQ_MinChange']['phase_worst_mdd'])}`），先修复 `target_vol` 失效问题，再视利率环境分步调升债底至 `30%–40%`。",
         "",
     ])
@@ -3691,7 +3839,13 @@ def _slice_panel(panel: PricePanel, assets: tuple[AssetSpec, ...]) -> PricePanel
     )
 
 
-def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
+def run_noqdii_repricing(
+    data_dir: Path,
+    out_dir: Path,
+    *,
+    backtest_start: date = DEFAULT_BACKTEST_START,
+    backtest_end: date | None = None,
+) -> dict:
     """运行去 QDII 全指标重定价回测、绑定分析、信息格与参数重调验证, 输出报告与 JSON."""
     repo = KlineRepository(DataStore(data_dir))
     assets_map: dict[tuple[bool, str], tuple[AssetSpec, ...]] = {}
@@ -3720,6 +3874,9 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
     s50_valid = np.where(np.isfinite(p_noq_e1.prices[:, s50_col]))[0]
     star50_warm_date = p_noq_e1.dates[int(s50_valid[0]) + 60]
 
+    # 解析 --start/--end 回测窗口 (校验预热余量; 不满足时抛出含数据起点与最早可起跑日的可读错误)
+    win_start, win_end, warmup_days = _resolve_backtest_window(p_all_e1.dates, backtest_start, backtest_end)
+
     # 1) 跑全部核心配置 (12C原档 / 主格子 / 5信息格 / 3重调代表格) x (E0 / E1 / E2)
     profile_list = _noqdii_profiles()
     profiles = {p.code: p for p in profile_list}
@@ -3730,30 +3887,46 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
             a = assets_map[(prof.include_qdii, tk)]
             p = get_panel(prof.include_qdii, tk)
             cells[prof.code][tk] = _summarize_noqdii_run(
-                p, a, prof.cfg, star50_warm_date=star50_warm_date
+                p,
+                a,
+                prof.cfg,
+                star50_warm_date=star50_warm_date,
+                backtest_start=win_start,
+                backtest_end=win_end,
             )
 
     # 反事实对照: 12C-noQDII 不含科创50 (E1)
     a_noq_nos50 = build_otc_assets(use_a_share_total_return_etf=True, include_star50=False, include_qdii=False)
     p_noq_nos50 = _slice_panel(p_all_e1, a_noq_nos50)
     no_star50_sanity = _summarize_noqdii_run(
-        p_noq_nos50, a_noq_nos50, profiles["12C_noQDII"].cfg, star50_warm_date=None
+        p_noq_nos50,
+        a_noq_nos50,
+        profiles["12C_noQDII"].cfg,
+        star50_warm_date=None,
+        backtest_start=win_start,
+        backtest_end=win_end,
     )
 
-    # 2) 单资产 2017-2026 独立表现与 2026 峰->谷归因快照
+    # 2) 单资产窗口内独立表现与 2026 峰->谷归因快照 (仅当窗口完整覆盖 2026 深调区间)
     a_all_e1 = assets_map[(True, "E1")]
-    i_bt0 = p_all_e1.dates.index(date(2017, 1, 3))
+    i_bt0 = p_all_e1.dates.index(win_start)
+    i_bt_end = p_all_e1.dates.index(win_end)
+    win_dates = p_all_e1.dates[i_bt0 : i_bt_end + 1]
     single_asset_stats: list[dict] = []
     for ci, spec in enumerate(a_all_e1):
-        col = p_all_e1.prices[i_bt0:, ci]
+        col = p_all_e1.prices[i_bt0 : i_bt_end + 1, ci]
         if np.all(np.isfinite(col)):
-            m_all = compute_window_metrics(spec.key, p_all_e1.dates[i_bt0:], col, p_all_e1.dates[i_bt0], p_all_e1.dates[-1])
-            m_25 = compute_window_metrics(spec.key, p_all_e1.dates[i_bt0:], col, p_all_e1.dates[i_bt0], date(2025, 12, 31))
-            cagr_25: float | None = m_25.cagr
+            m_all = compute_window_metrics(spec.key, win_dates, col, win_dates[0], win_dates[-1])
+            m_25 = _window_metrics_or_none(
+                spec.key, win_dates, col, win_dates[0], min(date(2025, 12, 31), win_end)
+            )
+            cagr_25: float | None = None if m_25 is None else m_25.cagr
         else:
             vi = np.where(np.isfinite(col))[0]
-            sd = p_all_e1.dates[i_bt0 + int(vi[0])]
-            m_all = compute_window_metrics(spec.key, p_all_e1.dates[i_bt0 + int(vi[0]) :], col[int(vi[0]) :], sd, p_all_e1.dates[-1])
+            if len(vi) == 0:
+                continue  # 本窗口内无任何有效数据 (如 star50 尚未上市)
+            sd = win_dates[int(vi[0])]
+            m_all = compute_window_metrics(spec.key, win_dates[int(vi[0]) :], col[int(vi[0]) :], sd, win_dates[-1])
             cagr_25 = None
         single_asset_stats.append(
             {
@@ -3767,43 +3940,46 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
             }
         )
 
-    i_26_peak = p_all_e1.dates.index(date(2026, 1, 29))
-    i_26_trough = p_all_e1.dates.index(date(2026, 11, 25))
-    diag_2026_assets = [
-        {
-            "key": spec.key,
-            "label": spec.label,
-            "ret": float(p_all_e1.prices[i_26_trough, ci] / p_all_e1.prices[i_26_peak, ci] - 1.0),
-        }
-        for ci, spec in enumerate(a_all_e1)
-    ]
+    diag_2026_assets: list[dict] = []
+    diag_2026_snapshots: dict[str, list[dict]] = {code: [] for code in ("12C_orig", "12C_noQDII", "NoQ_Opt")}
+    has_2026_diag = win_start <= date(2026, 1, 29) and win_end >= date(2026, 11, 25)
+    if has_2026_diag:
+        i_26_peak = p_all_e1.dates.index(date(2026, 1, 29))
+        i_26_trough = p_all_e1.dates.index(date(2026, 11, 25))
+        diag_2026_assets = [
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "ret": float(p_all_e1.prices[i_26_trough, ci] / p_all_e1.prices[i_26_peak, ci] - 1.0),
+            }
+            for ci, spec in enumerate(a_all_e1)
+        ]
 
-    snap_dates = (
-        date(2026, 1, 29),
-        date(2026, 2, 13),
-        date(2026, 4, 1),
-        date(2026, 6, 22),
-        date(2026, 11, 25),
-    )
-    diag_2026_snapshots: dict[str, list[dict]] = {}
-    for code in ("12C_orig", "12C_noQDII", "NoQ_Opt"):
-        res_e1: BacktestResult = cells[code]["E1"]["result"]
-        snaps: list[dict] = []
-        for dt in snap_dates:
-            idx = next(i for i, d in enumerate(res_e1.dates) if d >= dt)
-            snaps.append(
-                {
-                    "date": res_e1.dates[idx].isoformat(),
-                    "dd": float(res_e1.drawdown[idx]),
-                    "gold": float(res_e1.weights["gold"][idx]),
-                    "div_lowvol": float(res_e1.weights["div_lowvol"][idx]),
-                    "qdii": float(res_e1.weights.get("nasdaq100", np.zeros(len(res_e1.dates)))[idx])
-                    + float(res_e1.weights.get("sp500", np.zeros(len(res_e1.dates)))[idx]),
-                    "bond": float(res_e1.weights["bond_policy"][idx]) + float(res_e1.weights["bond_30y"][idx]),
-                    "cash": float(res_e1.weights["short_bond"][idx]),
-                }
-            )
-        diag_2026_snapshots[code] = snaps
+        snap_dates = (
+            date(2026, 1, 29),
+            date(2026, 2, 13),
+            date(2026, 4, 1),
+            date(2026, 6, 22),
+            date(2026, 11, 25),
+        )
+        for code in ("12C_orig", "12C_noQDII", "NoQ_Opt"):
+            res_e1: BacktestResult = cells[code]["E1"]["result"]
+            snaps: list[dict] = []
+            for dt in snap_dates:
+                idx = next(i for i, d in enumerate(res_e1.dates) if d >= dt)
+                snaps.append(
+                    {
+                        "date": res_e1.dates[idx].isoformat(),
+                        "dd": float(res_e1.drawdown[idx]),
+                        "gold": float(res_e1.weights["gold"][idx]),
+                        "div_lowvol": float(res_e1.weights["div_lowvol"][idx]),
+                        "qdii": float(res_e1.weights.get("nasdaq100", np.zeros(len(res_e1.dates)))[idx])
+                        + float(res_e1.weights.get("sp500", np.zeros(len(res_e1.dates)))[idx]),
+                        "bond": float(res_e1.weights["bond_policy"][idx]) + float(res_e1.weights["bond_30y"][idx]),
+                        "cash": float(res_e1.weights["short_bond"][idx]),
+                    }
+                )
+            diag_2026_snapshots[code] = snaps
 
     # 3) 参数重调平台扫描 (A25/G25/R50, bond x vol, drift=5% vs 去噪 drift=2%, E1)
     a_noq_e1 = assets_map[(False, "E1")]
@@ -3812,8 +3988,12 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
         for vol in (0.050, 0.055, 0.060, 0.065, 0.070, 0.080, 0.095):
             c5 = _make_noqdii_cfg(a_cap=0.25, g_cap=0.25, vol=vol, risk_cap=0.50, bond_weight=bw, drift=0.05)
             c2 = _make_noqdii_cfg(a_cap=0.25, g_cap=0.25, vol=vol, risk_cap=0.50, bond_weight=bw, drift=0.02)
-            r5 = run_backtest(p_noq_e1, a_noq_e1, c5, stress_windows=())
-            r2 = run_backtest(p_noq_e1, a_noq_e1, c2, stress_windows=())
+            r5 = run_backtest(
+                p_noq_e1, a_noq_e1, c5, backtest_start=win_start, backtest_end=win_end, stress_windows=()
+            )
+            r2 = run_backtest(
+                p_noq_e1, a_noq_e1, c2, backtest_start=win_start, backtest_end=win_end, stress_windows=()
+            )
             valid_exv = r5.ex_ante_vol[~np.isnan(r5.ex_ante_vol)]
             vol_bind_rate = float(np.mean(valid_exv > vol + 1e-9)) if len(valid_exv) else 0.0
             plateau_rows.append(
@@ -3832,8 +4012,11 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
             )
 
     # 4) 稳健性校验: 5 星期相位 / drift=2% / H1&H2 / 扣2026前 / 2022 相关性归一压力 S2a & S2b
-    idx_170103 = p_noq_e1.dates.index(date(2017, 1, 3))
-    phase_starts = [p_noq_e1.dates[idx_170103 + k] for k in range(5)]
+    # 相位起点取自实际窗口起点; H1/H2 与固定窗口均裁剪到 [--start, --end], 不重叠者记 None
+    idx_start = p_noq_e1.dates.index(win_start)
+    phase_starts = [d for d in (p_noq_e1.dates[idx_start + k] for k in range(5)) if d <= win_end]
+    if not phase_starts:
+        phase_starts = [win_start]
     p_s2a = apply_correlation_breakdown_stress(
         p_noq_e1, a_noq_e1, start_date=date(2022, 1, 1), end_date=date(2022, 12, 31),
         bond_shock=-0.03, gold_shock=-0.10, driver_key="csi300", mode="co_move",
@@ -3843,7 +4026,9 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
         bond_shock=-0.06, gold_shock=-0.15, driver_key="csi300", mode="co_move",
     )
     ref_ph_mdds = [
-        run_backtest(p_all_e1, a_all_e1, profiles["12C_orig"].cfg, backtest_start=sd, stress_windows=()).full_metrics.max_drawdown
+        run_backtest(
+            p_all_e1, a_all_e1, profiles["12C_orig"].cfg, backtest_start=sd, backtest_end=win_end, stress_windows=()
+        ).full_metrics.max_drawdown
         for sd in phase_starts
     ]
     robust_checks: dict[str, dict] = {
@@ -3853,19 +4038,37 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
             "phase_mean_mdd": float(np.mean(ref_ph_mdds)),
         }
     }
+
+    def _clipped_run(cfg_x: StrategyConfig, ws: date, we: date) -> BacktestResult | None:
+        if sum(1 for d in p_noq_e1.dates if ws <= d <= we) < 2:
+            return None
+        return run_backtest(p_noq_e1, a_noq_e1, cfg_x, backtest_start=ws, backtest_end=we, stress_windows=())
+
     for code in ("12C_noQDII", "NoQ_Opt", "NoQ_Opt_V6", "NoQ_MinChange"):
         cfg = profiles[code].cfg
         r_full: BacktestResult = cells[code]["E1"]["result"]
-        ph_res = [run_backtest(p_noq_e1, a_noq_e1, cfg, backtest_start=sd, stress_windows=()) for sd in phase_starts]
+        ph_res = [
+            run_backtest(p_noq_e1, a_noq_e1, cfg, backtest_start=sd, backtest_end=win_end, stress_windows=())
+            for sd in phase_starts
+        ]
         ph_mdds = [x.full_metrics.max_drawdown for x in ph_res]
-        r_d2 = run_backtest(p_noq_e1, a_noq_e1, replace(cfg, drift_threshold=0.02), stress_windows=())
-        r_h1 = run_backtest(p_noq_e1, a_noq_e1, cfg, backtest_start=date(2017, 1, 1), backtest_end=date(2021, 6, 30), stress_windows=())
-        r_h2 = run_backtest(p_noq_e1, a_noq_e1, cfg, backtest_start=date(2021, 7, 1), backtest_end=date(2026, 12, 31), stress_windows=())
-        m_pre26 = compute_window_metrics("17-25", r_full.dates, r_full.nav, r_full.dates[0], date(2025, 12, 31))
-        r_s2a = run_backtest(p_s2a, a_noq_e1, cfg, stress_windows=())
-        r_s2b = run_backtest(p_s2b, a_noq_e1, cfg, stress_windows=())
-        m_s2a = compute_window_metrics("2022", r_s2a.dates, r_s2a.nav, date(2022, 1, 1), date(2022, 12, 31))
-        m_s2b = compute_window_metrics("2022", r_s2b.dates, r_s2b.nav, date(2022, 1, 1), date(2022, 12, 31))
+        r_d2 = run_backtest(
+            p_noq_e1, a_noq_e1, replace(cfg, drift_threshold=0.02),
+            backtest_start=win_start, backtest_end=win_end, stress_windows=(),
+        )
+        r_h1 = _clipped_run(cfg, max(win_start, date(2017, 1, 1)), min(win_end, date(2021, 6, 30)))
+        r_h2 = _clipped_run(cfg, max(win_start, date(2021, 7, 1)), min(win_end, date(2026, 12, 31)))
+        m_pre26 = _window_metrics_or_none(
+            "pre-2026", r_full.dates, r_full.nav, r_full.dates[0], min(date(2025, 12, 31), win_end)
+        )
+        r_s2a = run_backtest(
+            p_s2a, a_noq_e1, cfg, backtest_start=win_start, backtest_end=win_end, stress_windows=()
+        )
+        r_s2b = run_backtest(
+            p_s2b, a_noq_e1, cfg, backtest_start=win_start, backtest_end=win_end, stress_windows=()
+        )
+        m_s2a = _window_metrics_or_none("2022", r_s2a.dates, r_s2a.nav, date(2022, 1, 1), date(2022, 12, 31))
+        m_s2b = _window_metrics_or_none("2022", r_s2b.dates, r_s2b.nav, date(2022, 1, 1), date(2022, 12, 31))
         robust_checks[code] = {
             "phase_best_mdd": max(ph_mdds),
             "phase_worst_mdd": min(ph_mdds),
@@ -3873,14 +4076,14 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
             "d2_cagr": r_d2.full_metrics.cagr,
             "d2_mdd": r_d2.full_metrics.max_drawdown,
             "d2_calmar": r_d2.full_metrics.calmar,
-            "h1_cagr": r_h1.full_metrics.cagr,
-            "h1_mdd": r_h1.full_metrics.max_drawdown,
-            "h2_cagr": r_h2.full_metrics.cagr,
-            "h2_mdd": r_h2.full_metrics.max_drawdown,
-            "pre2026_cagr": m_pre26.cagr,
-            "pre2026_mdd": m_pre26.max_drawdown,
-            "stress_s2a_2022_mdd": m_s2a.max_drawdown,
-            "stress_s2b_2022_mdd": m_s2b.max_drawdown,
+            "h1_cagr": None if r_h1 is None else r_h1.full_metrics.cagr,
+            "h1_mdd": None if r_h1 is None else r_h1.full_metrics.max_drawdown,
+            "h2_cagr": None if r_h2 is None else r_h2.full_metrics.cagr,
+            "h2_mdd": None if r_h2 is None else r_h2.full_metrics.max_drawdown,
+            "pre2026_cagr": None if m_pre26 is None else m_pre26.cagr,
+            "pre2026_mdd": None if m_pre26 is None else m_pre26.max_drawdown,
+            "stress_s2a_2022_mdd": None if m_s2a is None else m_s2a.max_drawdown,
+            "stress_s2b_2022_mdd": None if m_s2b is None else m_s2b.max_drawdown,
         }
 
     # 5) 逐年表现对比 (2017-2026, E1)
@@ -3916,12 +4119,20 @@ def run_noqdii_repricing(data_dir: Path, out_dir: Path) -> dict:
         robust_checks=robust_checks,
         yearly_cmp=yearly_cmp,
         star50_warm_date=star50_warm_date,
+        win_start=win_start,
+        win_end=win_end,
+        warmup_days=warmup_days,
     )
     report_path = out_dir / "noqdii-report.md"
     report_path.write_text(report_md, encoding="utf-8")
 
     summary = {
         "mode": "noqdii",
+        "backtest_window": {
+            "start": win_start.isoformat(),
+            "end": win_end.isoformat(),
+            "warmup_trading_days": warmup_days,
+        },
         "star50_warmup_ready": star50_warm_date.isoformat(),
         "profiles": {
             code: {
@@ -4046,15 +4257,25 @@ def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_day
     ramp = full_cmp["ramp"]
     drag_pp = (lump["cagr"] - ramp["cagr"]) * 100.0
     mdd_impr_pp = (ramp["max_drawdown"] - lump["max_drawdown"]) * 100.0
-    worst_entry_mdd = min(e["ramp"]["first_year_mdd"] for e in entries)
-    worst_entry_mdd_lump = min(e["lump"]["first_year_mdd"] for e in entries)
-    mean_mdd_impr_pp = float(
-        np.mean([(e["ramp"]["first_year_mdd"] - e["lump"]["first_year_mdd"]) * 100.0 for e in entries])
-    )
+    if entries:
+        worst_entry_mdd = min(e["ramp"]["first_year_mdd"] for e in entries)
+        worst_entry_mdd_lump = min(e["lump"]["first_year_mdd"] for e in entries)
+        mean_mdd_impr_pp = float(
+            np.mean([(e["ramp"]["first_year_mdd"] - e["lump"]["first_year_mdd"]) * 100.0 for e in entries])
+        )
+        entry_starts_brief = " / ".join(e["start_date"] for e in entries)
+        mdd_impr_sentence = (
+            f"{len(entries)} 个踩雷起跑日（{entry_starts_brief}）首年最惨亏损平均改善 **{mean_mdd_impr_pp:+.2f}pp**；"
+            f"其中最差首年亏损，一次性进场为 `{_fmt_pct(worst_entry_mdd_lump)}`，"
+            f"爬坡进场为 `{_fmt_pct(worst_entry_mdd)}`（逐组数字见第二节）。"
+        )
+    else:
+        mdd_impr_sentence = "当前回测窗口（--end）未覆盖任何踩雷起跑日，第二节对照从缺。"
     lump_path_brief = "、".join(
         f"第 {r['step']} 日 {r['risk_weight'] * 100:.1f}%" for r in full_cmp["lump_risk_path"]
     )
     first_year_label = lump["first_year_start"][:4]
+    end_date_label = full_cmp["end_date"]
 
     def path_rows(side: str) -> str:
         out = []
@@ -4072,7 +4293,7 @@ def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_day
         "# NoQ-Opt 实盘爬坡口径回测：分批进场 vs 一次性进场",
         "",
         f"> 生成日期：{date.today().isoformat()}  ",
-        f"> 回测区间：`{full_cmp['start_date']}` → `{full_cmp['end_date']}`（共 {full_cmp['trading_days']} 个交易日，含 2016 年完整预热）  ",
+        f"> 回测区间：`{full_cmp['start_date']}` → `{full_cmp['end_date']}`（共 {full_cmp['trading_days']} 个交易日，起点前含 {full_cmp['warmup_trading_days']} 个交易日预热）  ",
         f"> 实盘爬坡计划：利率债底仓 40% 当日建满；风险仓（A+G，目标 ≤50%）自 25% 起步、{ramp_days} 个交易日（约 3 个自然月）线性爬至 50%，爬坡期内每 20 个交易日（约 1 个月）按当日线性目标步进加仓，期满后与 NoQ-Opt 稳态参数完全一致  ",
         "> 对照基线：NoQ-Opt 一次性进场（同参数、同起点首日直接建满 40% 债底 + 50% 风险仓）  ",
         "> **口径声明**：全表为 `E1` 口径 = A 股前复权 ETF（`510300/510500/512100/510880→512890`）真实股息实绩，与 [noqdii-report.md](noqdii-report.md) 同一面板、同一 NoQ-Opt 参数（`仅 L1，vol=5.5%，risk≤50% [A≤25/G≤25]，利率债底仓 40%`）。",
@@ -4088,8 +4309,7 @@ def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_day
         f"全期 MDD 从 `{_fmt_pct(lump['max_drawdown'])}` 变为 `{_fmt_pct(ramp['max_drawdown'])}`（{mdd_impr_pp:+.2f}pp，正值 = 更浅），"
         f"Calmar 由 `{lump['calmar']:.2f}` 变为 `{ramp['calmar']:.2f}`。",
         "2. **② 对踩雷开场的首年最惨亏损改善**："
-        f"三个踩雷起跑日（2020-01-02 / 2022-01-04 / 2026-01-05）首年最惨亏损平均改善 **{mean_mdd_impr_pp:+.2f}pp**；"
-        f"三组中最差首年亏损，一次性进场为 `{_fmt_pct(worst_entry_mdd_lump)}`，爬坡进场为 `{_fmt_pct(worst_entry_mdd)}`（逐组数字见第二节）。",
+        f"{mdd_impr_sentence}",
         "3. **③ 给老板的一句话「实盘计划预期收益」**：见下方结论。",
         "",
         "---",
@@ -4119,9 +4339,9 @@ def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_day
         "",
         "---",
         "",
-        "## 二、踩雷入场三组：首年「爬坡 vs 一次性」对照（E1）",
+        f"## 二、踩雷入场（{len(entries)} 组）：首年「爬坡 vs 一次性」对照（E1）",
         "",
-        "| 入场日 | 踩雷背景 | 一次性首年收益 | 爬坡首年收益 | 首年收益差 | 一次性首年最惨亏损 | 爬坡首年最惨亏损 | 最惨亏损改善 | 一次性至 2026-12-11 年化 | 爬坡至 2026-12-11 年化 |",
+        f"| 入场日 | 踩雷背景 | 一次性首年收益 | 爬坡首年收益 | 首年收益差 | 一次性首年最惨亏损 | 爬坡首年最惨亏损 | 最惨亏损改善 | 一次性至 {end_date_label} 年化 | 爬坡至 {end_date_label} 年化 |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for e in entries:
@@ -4136,11 +4356,36 @@ def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_day
             f"| {_fmt_pct(lump_e['cagr'])} | {_fmt_pct(ramp_e['cagr'])} |"
         )
 
+    if not entries:
+        lines.extend([
+            "",
+            "（当前回测窗口 `--end` 早于最早的踩雷起跑日 2020-01-02，本节无可用对照组。）",
+        ])
+
     lines.extend([
         "",
-        "- **窗口口径注记**：首年 = 入场日 → 入场日 + 1 年（自然日）；2026-01-05 组首年窗口截至数据末端 `2026-12-11`（约 11.2 个月，非完整首年）。"
-        "「至 2026-12-11 年化」为该入场组全段运行的年化收益，展示爬坡期满后两条路径的收敛程度。",
-        f"- **最差踩雷开场（三组中首年最惨）**：一次性进场 `{_fmt_pct(worst_entry_mdd_lump)}` vs 爬坡进场 `{_fmt_pct(worst_entry_mdd)}`。",
+        f"- **窗口口径注记**：首年 = 入场日 → 入场日 + 1 年（自然日），若超出数据末端则截至 `{end_date_label}`（如 2026-01-05 组，非完整首年）。"
+        f"「至 {end_date_label} 年化」为该入场组全段运行的年化收益，展示爬坡期满后两条路径的收敛程度。",
+    ])
+    if entries:
+        lines.append(
+            f"- **最差踩雷开场（{len(entries)} 组中首年最惨）**：一次性进场 `{_fmt_pct(worst_entry_mdd_lump)}` vs 爬坡进场 `{_fmt_pct(worst_entry_mdd)}`。"
+        )
+
+    if entries:
+        conclusion_2 = (
+            f"2. **踩雷开场首年最惨亏损**：{len(entries)} 组平均改善 {mean_mdd_impr_pp:+.2f}pp，逐组见第二节；"
+            f"其中最差首年亏损，一次性为 `{_fmt_pct(worst_entry_mdd_lump)}`，爬坡为 `{_fmt_pct(worst_entry_mdd)}`。"
+        )
+        conclusion_3_tail = (
+            f"即使建仓即踩雷，首年最惨亏损也从一次性的 {_fmt_pct(worst_entry_mdd_lump)} 收窄至 "
+            f"**{_fmt_pct(worst_entry_mdd)}**——分批进场几乎不牺牲长期收益，却显著缓冲踩雷开场。"
+        )
+    else:
+        conclusion_2 = "2. **踩雷开场首年最惨亏损**：当前窗口未覆盖任何踩雷起跑日，暂无对照。"
+        conclusion_3_tail = "踩雷开场防御效果见全周期窗口的第二节对照。"
+
+    lines.extend([
         "",
         "---",
         "",
@@ -4149,18 +4394,22 @@ def _build_ramp_report_markdown(*, full_cmp: dict, entries: list[dict], ramp_day
         f"1. **全期年化影响 {drag_pp:+.2f}pp**（{_fmt_pct(lump['cagr'])} → {_fmt_pct(ramp['cagr'])}，负值 = 爬坡更高）："
         f"爬坡只影响全期中前 {ramp_days} 个交易日（占比 {ramp_days / full_cmp['trading_days'] * 100:.1f}%），长期年化几乎不受进场方式影响；"
         f"全期 MDD 变化 {mdd_impr_pp:+.2f}pp（正值 = 爬坡更浅），Calmar 由 `{lump['calmar']:.2f}` 变为 `{ramp['calmar']:.2f}`。",
-        f"2. **踩雷开场首年最惨亏损**：三组平均改善 {mean_mdd_impr_pp:+.2f}pp，逐组见第二节；"
-        f"三组中最差首年亏损，一次性为 `{_fmt_pct(worst_entry_mdd_lump)}`，爬坡为 `{_fmt_pct(worst_entry_mdd)}`。",
+        conclusion_2,
         f"3. **给老板的一句话**：按实盘分批进场计划执行 NoQ-Opt，全期年化预期约 **{_fmt_pct(lump['cagr'])}**"
         f"（E1 实绩口径；爬坡口径实测 {_fmt_pct(ramp['cagr'])}，与一次性进场差异 {drag_pp:+.2f}pp 为路径噪声量级，"
-        f"长期年化预期不变），即使建仓即踩雷，首年最惨亏损也从一次性的 {_fmt_pct(worst_entry_mdd_lump)} 收窄至 "
-        f"**{_fmt_pct(worst_entry_mdd)}**——分批进场几乎不牺牲长期收益，却显著缓冲踩雷开场。",
+        f"长期年化预期不变），{conclusion_3_tail}",
         "",
     ])
     return "\n".join(lines) + "\n"
 
 
-def run_noq_ramp_analysis(data_dir: Path, out_dir: Path) -> dict:
+def run_noq_ramp_analysis(
+    data_dir: Path,
+    out_dir: Path,
+    *,
+    backtest_start: date = DEFAULT_BACKTEST_START,
+    backtest_end: date | None = None,
+) -> dict:
     """运行 NoQ-Opt 实盘爬坡口径 (分批进场) vs 一次性进场对照回测 (E1), 输出报告与 JSON."""
     repo = KlineRepository(DataStore(data_dir))
     a_e1 = build_otc_assets(use_a_share_total_return_etf=True, include_star50=True, include_qdii=False)
@@ -4168,6 +4417,7 @@ def run_noq_ramp_analysis(data_dir: Path, out_dir: Path) -> dict:
     risk_keys = tuple(a.key for a in a_e1 if a.category == "risk")
     bond_keys = tuple(a.key for a in a_e1 if a.category == "bond")
     cash_key = next(a.key for a in a_e1 if a.category == "cash")
+    win_start, win_end, warmup_days = _resolve_backtest_window(p_e1.dates, backtest_start, backtest_end)
 
     # NoQ-Opt 稳态参数 (与 noqdii 模式推荐代表格完全一致); 爬坡只改进场方式, 不改稳态纪律
     lump_cfg = _make_noqdii_cfg(a_cap=0.25, g_cap=0.25, vol=0.055, risk_cap=0.50, bond_weight=0.40)
@@ -4181,15 +4431,20 @@ def run_noq_ramp_analysis(data_dir: Path, out_dir: Path) -> dict:
         ramp_start_bond_weight=lump_cfg.bond_base_weight,
     )
 
-    # 1) 全周期对照: 2017-01-03 起爬坡 vs 一次性 (E1)
-    r_lump = run_backtest(p_e1, a_e1, lump_cfg, stress_windows=())
-    r_ramp = run_backtest(p_e1, a_e1, ramp_cfg, stress_windows=())
+    # 1) 全周期对照: 窗口起点起爬坡 vs 一次性 (E1)
+    r_lump = run_backtest(
+        p_e1, a_e1, lump_cfg, backtest_start=win_start, backtest_end=win_end, stress_windows=()
+    )
+    r_ramp = run_backtest(
+        p_e1, a_e1, ramp_cfg, backtest_start=win_start, backtest_end=win_end, stress_windows=()
+    )
     fy_start = r_lump.dates[0]
     fy_end = _first_year_end(fy_start)
     full_cmp = {
         "start_date": r_lump.dates[0].isoformat(),
         "end_date": r_lump.dates[-1].isoformat(),
         "trading_days": len(r_lump.dates),
+        "warmup_trading_days": warmup_days,
         "lump": _run_summary(r_lump, fy_start, fy_end),
         "ramp": _run_summary(r_ramp, fy_start, fy_end),
         "ramp_risk_path": _weight_path_rows(r_ramp, risk_keys, bond_keys, cash_key, RAMP_PATH_STEPS),
@@ -4198,12 +4453,15 @@ def run_noq_ramp_analysis(data_dir: Path, out_dir: Path) -> dict:
     full_cmp["cagr_drag"] = full_cmp["lump"]["cagr"] - full_cmp["ramp"]["cagr"]
     full_cmp["mdd_delta"] = full_cmp["ramp"]["max_drawdown"] - full_cmp["lump"]["max_drawdown"]
 
-    # 2) 踩雷入场三组: 同一起跑日分别按一次性 / 爬坡进场, 跑至数据末端
+    # 2) 踩雷入场三组: 同一起跑日分别按一次性 / 爬坡进场, 跑至窗口末端
+    # (踩雷起跑日为固定历史场景日期, 早于 --end 的组自动跳过)
     entries: list[dict] = []
     for code, sd, note in RAMP_ENTRY_STARTS:
+        if sd > win_end:
+            continue
         fy_end_e = _first_year_end(sd)
-        rl = run_backtest(p_e1, a_e1, lump_cfg, backtest_start=sd, stress_windows=())
-        rr = run_backtest(p_e1, a_e1, ramp_cfg, backtest_start=sd, stress_windows=())
+        rl = run_backtest(p_e1, a_e1, lump_cfg, backtest_start=sd, backtest_end=win_end, stress_windows=())
+        rr = run_backtest(p_e1, a_e1, ramp_cfg, backtest_start=sd, backtest_end=win_end, stress_windows=())
         sl = _run_summary(rl, sd, fy_end_e)
         sr = _run_summary(rr, sd, fy_end_e)
         entries.append(
@@ -4255,12 +4513,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
     ap.add_argument(
+        "--start",
+        type=_parse_iso_date("start"),
+        default=None,
+        help="回测起始日 ISO 日期 (默认 2017-01-03); 仅 baseline/noqdii/ramp 单连续窗口模式生效, grid/robustness/star50 固定窗口并忽略",
+    )
+    ap.add_argument(
+        "--end",
+        type=_parse_iso_date("end"),
+        default=None,
+        help="回测结束日 ISO 日期 (默认数据最新交易日); 仅 baseline/noqdii/ramp 单连续窗口模式生效",
+    )
+    ap.add_argument(
         "--out-dir",
         type=Path,
         default=None,
         help="报告与图表输出目录 (默认 data/otc-fund-plan)",
     )
     args = ap.parse_args(argv)
+
+    backtest_start = DEFAULT_BACKTEST_START if args.start is None else args.start
+    if args.mode in FIXED_WINDOW_MODES and (args.start is not None or args.end is not None):
+        print(
+            f"提示: --start/--end 仅对 baseline/noqdii/ramp 模式生效, {args.mode} 模式使用固定回测窗口, 已忽略。",
+            file=sys.stderr,
+        )
 
     data_dir = Path(args.data_dir) if args.data_dir is not None else settings.data_dir
     out_dir = Path(args.out_dir) if args.out_dir is not None else (data_dir / "otc-fund-plan")
@@ -4282,12 +4559,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "noqdii":
-        noq_summary = run_noqdii_repricing(data_dir, out_dir)
+        try:
+            noq_summary = run_noqdii_repricing(
+                data_dir, out_dir, backtest_start=backtest_start, backtest_end=args.end
+            )
+        except BacktestWindowError as exc:
+            ap.error(str(exc))
         print(json.dumps({"mode": "noqdii", "report": noq_summary["report"]}, ensure_ascii=False, indent=2))
         return 0
 
     if args.mode == "ramp":
-        ramp_summary = run_noq_ramp_analysis(data_dir, out_dir)
+        try:
+            ramp_summary = run_noq_ramp_analysis(
+                data_dir, out_dir, backtest_start=backtest_start, backtest_end=args.end
+            )
+        except BacktestWindowError as exc:
+            ap.error(str(exc))
         print(
             json.dumps(
                 {
@@ -4312,17 +4599,25 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = KlineRepository(DataStore(data_dir))
     panel = load_proxy_panel(repo, DEFAULT_ASSETS)
+    try:
+        win_start, win_end, warmup_days = _resolve_backtest_window(panel.dates, backtest_start, args.end)
+    except BacktestWindowError as exc:
+        ap.error(str(exc))
+
+    def _bt(
+        cfg: StrategyConfig,
+        assets: tuple[AssetSpec, ...] = DEFAULT_ASSETS,
+        pnl: PricePanel = panel,
+    ) -> BacktestResult:
+        """按 --start/--end 解析出的统一窗口跑单次回测."""
+        return run_backtest(pnl, assets, cfg, backtest_start=win_start, backtest_end=win_end)
 
     # 1. 核心基线 + 消融实验
-    res_base = run_backtest(panel, DEFAULT_ASSETS, StrategyConfig())
-    res_no_cb = run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(enable_circuit_breaker=False))
-    res_l1 = run_backtest(
-        panel, DEFAULT_ASSETS, StrategyConfig(enable_trend_filter=False, enable_circuit_breaker=False)
-    )
-    res_static = run_backtest(
-        panel,
-        DEFAULT_ASSETS,
-        StrategyConfig(enable_vol_target=False, enable_trend_filter=False, enable_circuit_breaker=False),
+    res_base = _bt(StrategyConfig())
+    res_no_cb = _bt(StrategyConfig(enable_circuit_breaker=False))
+    res_l1 = _bt(StrategyConfig(enable_trend_filter=False, enable_circuit_breaker=False))
+    res_static = _bt(
+        StrategyConfig(enable_vol_target=False, enable_trend_filter=False, enable_circuit_breaker=False)
     )
 
     # 2. 稳健性敏感性对照
@@ -4339,28 +4634,32 @@ def main(argv: list[str] | None = None) -> int:
     panel_flat2 = load_proxy_panel(repo, DEFAULT_ASSETS, flat_cash_annual_rate=0.02)
 
     sensitivities: list[tuple[str, BacktestResult]] = [
-        ("敏感性：目标波动率 6% (下沿)", run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(target_vol=0.06))),
-        ("敏感性：目标波动率 8% (上沿)", run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(target_vol=0.08))),
+        ("敏感性：目标波动率 6% (下沿)", _bt(StrategyConfig(target_vol=0.06))),
+        ("敏感性：目标波动率 8% (上沿)", _bt(StrategyConfig(target_vol=0.08))),
         (
             "敏感性：中长债 30% + 目标波动 8%",
-            run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(bond_base_weight=0.30, target_vol=0.08)),
+            _bt(StrategyConfig(bond_base_weight=0.30, target_vol=0.08)),
         ),
-        ("敏感性：QDII 30 天锁定期", run_backtest(panel, assets_qdii30, StrategyConfig())),
-        ("敏感性：红利代理改用 000922 价格指数", run_backtest(panel_idx_div, assets_idx_div, StrategyConfig())),
-        ("敏感性：短债改用固定 2.00%/yr", run_backtest(panel_flat2, DEFAULT_ASSETS, StrategyConfig())),
-        ("敏感性：双周再平衡 (每 10 交易日)", run_backtest(panel, DEFAULT_ASSETS, StrategyConfig(rebalance_every_n_days=10))),
-        ("敏感性：错过窗口多拖 1 天 (T+2/T+3)", run_backtest(panel, assets_delay_plus1, StrategyConfig())),
+        ("敏感性：QDII 30 天锁定期", _bt(StrategyConfig(), assets=assets_qdii30)),
+        (
+            "敏感性：红利代理改用 000922 价格指数",
+            _bt(StrategyConfig(), assets=assets_idx_div, pnl=panel_idx_div),
+        ),
+        (
+            "敏感性：短债改用固定 2.00%/yr",
+            _bt(StrategyConfig(), pnl=panel_flat2),
+        ),
+        ("敏感性：双周再平衡 (每 10 交易日)", _bt(StrategyConfig(rebalance_every_n_days=10))),
+        ("敏感性：错过窗口多拖 1 天 (T+2/T+3)", _bt(StrategyConfig(), assets=assets_delay_plus1)),
         (
             "Phase 1 试跑 A 档 (风险上限 50%, vol=6%)",
-            run_backtest(
-                panel,
-                DEFAULT_ASSETS,
+            _bt(
                 StrategyConfig(
                     total_risk_cap=0.50,
                     sleeve_caps={"a_share": 0.18, "qdii": 0.18, "gold": 0.14},
                     bond_base_weight=0.28,
                     target_vol=0.06,
-                ),
+                )
             ),
         ),
     ]
@@ -4371,7 +4670,7 @@ def main(argv: list[str] | None = None) -> int:
     csi300_col = panel.asset_keys.index("csi300")
     csi300_nav = panel.prices[start_idx : end_idx + 1, csi300_col]
 
-    bonus_2026_gold = compute_window_metrics(
+    bonus_2026_gold = _window_metrics_or_none(
         "2026 黄金深调 (样本外)",
         res_base.dates,
         res_base.nav,
@@ -4386,13 +4685,16 @@ def main(argv: list[str] | None = None) -> int:
     csi300_windows: dict[str, WindowMetrics] = {
         res_base.full_metrics.name: compute_window_metrics(
             res_base.full_metrics.name, res_base.dates, csi300_nav, res_base.dates[0], res_base.dates[-1]
-        ),
-        bonus_2026_gold.name: compute_window_metrics(
-            bonus_2026_gold.name, res_base.dates, csi300_nav, date(2026, 1, 1), res_base.dates[-1]
-        ),
+        )
     }
+    if bonus_2026_gold is not None:
+        csi300_windows[bonus_2026_gold.name] = compute_window_metrics(
+            bonus_2026_gold.name, res_base.dates, csi300_nav, date(2026, 1, 1), res_base.dates[-1]
+        )
     for name, ws, we in DEFAULT_STRESS_WINDOWS:
-        csi300_windows[name] = compute_window_metrics(name, res_base.dates, csi300_nav, ws, we)
+        # 与 run_backtest 内部一致: 只统计与回测区间重叠的固定压力窗口
+        if ws <= res_base.dates[-1] and we >= res_base.dates[0]:
+            csi300_windows[name] = compute_window_metrics(name, res_base.dates, csi300_nav, ws, we)
     for yw in yearly_rows:
         yr = int(yw.name)
         csi300_windows[yw.name] = compute_window_metrics(
@@ -4418,6 +4720,7 @@ def main(argv: list[str] | None = None) -> int:
         sensitivities=sensitivities,
         yearly_rows=yearly_rows,
         bonus_2026_gold=bonus_2026_gold,
+        warmup_days=warmup_days,
         csi300_windows=csi300_windows,
         chart_rel_path=chart_path.name,
     )
@@ -4428,7 +4731,7 @@ def main(argv: list[str] | None = None) -> int:
         "baseline": {
             "full": _metrics_dict(res_base.full_metrics),
             "stress_windows": [_metrics_dict(w) for w in res_base.window_metrics],
-            "bonus_2026_gold": _metrics_dict(bonus_2026_gold),
+            "bonus_2026_gold": _metrics_dict(bonus_2026_gold) if bonus_2026_gold is not None else None,
             "avg_weights": {k: round(v, 4) for k, v in res_base.avg_weights.items()},
             "annual_turnover_one_way": round(res_base.annual_turnover_one_way, 4),
             "annual_fee_drag_pct": round(res_base.annual_fee_drag_pct, 6),
