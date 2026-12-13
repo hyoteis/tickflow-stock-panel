@@ -215,6 +215,8 @@ class StrategyConfig:
     enable_vol_target: bool = True
     enable_trend_filter: bool = True
     enable_circuit_breaker: bool = True
+    # 可选: 风险桶内单资产相对桶预算的最低占比下限 (如 {"star50": 0.15} 表示至少占所属风险桶的 15%)
+    intra_sleeve_min_shares: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -331,14 +333,20 @@ def build_otc_assets(
     use_a_share_total_return_etf: bool = False,
     a_share_alpha_drift: float = 0.0,
     alpha_asset_keys: tuple[str, ...] = ("csi300", "csi500", "csi1000"),
+    include_star50: bool = False,
+    star50_use_index: bool = False,
+    a_share_keep_keys: tuple[str, ...] | None = None,
 ) -> tuple[AssetSpec, ...]:
-    """按 A 股全收益代理与指增超额假设构建逻辑资产清单 (不修改 DEFAULT_ASSETS).
+    """按 A 股全收益代理、指增超额假设与科创50构建逻辑资产清单 (不修改 DEFAULT_ASSETS).
 
     - use_a_share_total_return_etf=True: 将沪深300/中证500/中证1000 价格指数替换为
       实盘前复权 ETF (510300 / 510500 / 000852->512100), 真实计入股息再投资;
       红利低波 (510880->512890) 已是前复权 ETF, 不重复叠加股息。
     - a_share_alpha_drift: 在指定 A 股标的持有份额上按自然日叠加扣费后净超额假设
       (严格作为建模假设标注, 不影响基准趋势/波动信号)。
+    - include_star50=True: 在 A 股桶内加入科创50 (`588000.SH` 上市前不拼接, 或
+      `star50_use_index=True` 时使用 `000688.SH` 指数作对照)。
+    - a_share_keep_keys: 可选白名单, 仅保留指定的 A 股桶内标的 (如 `("div_lowvol", "star50")` 哑铃变体)。
     """
     from dataclasses import replace
 
@@ -350,15 +358,41 @@ def build_otc_assets(
             ProxySegment("512100.SH", "etf", start_date=date(2016, 11, 4)),
         ),
     }
+    star50_spec = AssetSpec(
+        key="star50",
+        label="科创50 ETF" if not star50_use_index else "科创50指数",
+        sleeve="a_share",
+        category="risk",
+        segments=(
+            (ProxySegment("000688.SH", "index"),)
+            if star50_use_index
+            else (ProxySegment("588000.SH", "etf"),)
+        ),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    )
+
     alpha_set = set(alpha_asset_keys)
+    keep_a_set = set(a_share_keep_keys) if a_share_keep_keys is not None else None
     out: list[AssetSpec] = []
+    inserted_star50 = False
     for spec in DEFAULT_ASSETS:
+        if spec.sleeve == "a_share" and keep_a_set is not None and spec.key not in keep_a_set:
+            continue
         updated = spec
         if use_a_share_total_return_etf and spec.key in etf_overrides:
             updated = replace(updated, segments=etf_overrides[spec.key])
         if a_share_alpha_drift != 0.0 and spec.key in alpha_set:
             updated = replace(updated, annual_alpha_drift=a_share_alpha_drift)
         out.append(updated)
+        # 将科创50紧邻红利低波置于 A 股桶末尾
+        if include_star50 and not inserted_star50 and spec.key == "div_lowvol":
+            if keep_a_set is None or "star50" in keep_a_set:
+                out.append(star50_spec)
+            inserted_star50 = True
+    if include_star50 and not inserted_star50 and (keep_a_set is None or "star50" in keep_a_set):
+        out.insert(0, star50_spec)
     return tuple(out)
 
 
@@ -550,26 +584,70 @@ def _allocate_capped_inverse_vol(
     return weights
 
 
+def _apply_intra_sleeve_floors(
+    uw: dict[str, float],
+    floors: dict[str, float],
+) -> dict[str, float]:
+    """在风险桶内强制执行单资产最低占比下限, 其余未锁定资产按原倒波动率比例缩放至和为 1."""
+    active_floors = {k: max(0.0, float(floors[k])) for k in uw if k in floors and floors[k] > 0}
+    if not active_floors:
+        return uw
+    if len(uw) == 1:
+        return {next(iter(uw)): 1.0}
+
+    out = dict(uw)
+    pinned: set[str] = set()
+    # 迭代锁定低于下限的资产 (防重新缩放后另一资产跌破自身下限)
+    while True:
+        newly_pinned = [k for k, fl in active_floors.items() if k not in pinned and out[k] < fl - 1e-12]
+        if not newly_pinned:
+            break
+        pinned.update(newly_pinned)
+        pinned_sum = sum(active_floors[k] for k in pinned)
+        if pinned_sum >= 1.0 - 1e-12:
+            # 极端情况: 下限之和 >= 1, 按下限归一化
+            return {k: (active_floors[k] / pinned_sum if k in pinned else 0.0) for k in uw}
+        free_keys = [k for k in uw if k not in pinned]
+        free_orig = sum(uw[k] for k in free_keys)
+        rem = 1.0 - pinned_sum
+        for k in pinned:
+            out[k] = active_floors[k]
+        if free_orig > 1e-12:
+            for k in free_keys:
+                out[k] = rem * (uw[k] / free_orig)
+        elif free_keys:
+            for k in free_keys:
+                out[k] = rem / len(free_keys)
+    return out
+
+
 def compute_layer1_target_weights(
     returns_window: np.ndarray,
     assets: tuple[AssetSpec, ...],
     cfg: StrategyConfig,
+    *,
+    active_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, float], float]:
     """第一层: 事前 60 日波动率倒数配比 + 桶/单资产上限 + 组合目标波动率缩放.
 
     仅接收过去 vol_window 个交易日的收益率矩阵 (shape: W x M), 严格因果.
+    当提供 active_mask 时, 尚未上市或预热不足 vol_window 日的资产权重恒为 0 且不污染协方差矩阵.
     返回 (各资产基础目标权重 dict, 缩放前组合事前年化波动率).
     """
     key_to_idx = {a.key: i for i, a in enumerate(assets)}
+    m = len(assets)
+    active = np.ones(m, dtype=bool) if active_mask is None else np.asarray(active_mask, dtype=bool)
+
+    clean_rets = np.where(np.isfinite(returns_window), returns_window, 0.0)
 
     # 各资产 60 日年化波动率 (sample std, ddof=1)
-    vols = np.std(returns_window, axis=0, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)
+    vols = np.std(clean_rets, axis=0, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)
     vols = np.where(np.isfinite(vols) & (vols > 0), vols, 0.20)
 
-    # 1) 风险资产按 sleeve 分组, 桶内倒波动率分配, 再求桶整体 60 日实现波动率
+    # 1) 风险资产按 sleeve 分组 (仅纳入已上市且满 60 日预热的活跃资产), 桶内倒波动率分配
     risk_sleeves: dict[str, list[AssetSpec]] = {}
     for a in assets:
-        if a.category == "risk":
+        if a.category == "risk" and active[key_to_idx[a.key]]:
             risk_sleeves.setdefault(a.sleeve, []).append(a)
 
     intra_weights: dict[str, dict[str, float]] = {}
@@ -578,12 +656,14 @@ def compute_layer1_target_weights(
         iv = {a.key: 1.0 / max(float(vols[key_to_idx[a.key]]), cfg.vol_floor) for a in members}
         s_iv = sum(iv.values())
         uw = {k: v / s_iv for k, v in iv.items()}
+        if cfg.intra_sleeve_min_shares:
+            uw = _apply_intra_sleeve_floors(uw, cfg.intra_sleeve_min_shares)
         intra_weights[sleeve] = uw
 
         # 用桶内加权日收益率计算该风险桶的真实 60 日波动率 (自然包含桶内相关性)
-        sleeve_ret = np.zeros(returns_window.shape[0], dtype=np.float64)
+        sleeve_ret = np.zeros(clean_rets.shape[0], dtype=np.float64)
         for k, w in uw.items():
-            sleeve_ret += w * returns_window[:, key_to_idx[k]]
+            sleeve_ret += w * clean_rets[:, key_to_idx[k]]
         s_vol = float(np.std(sleeve_ret, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
         sleeve_inv_vols[sleeve] = 1.0 / max(s_vol if math.isfinite(s_vol) else 0.20, cfg.vol_floor)
 
@@ -602,7 +682,7 @@ def compute_layer1_target_weights(
             base_weights[k] = w
 
     # 3) 中长利率债压舱石: 桶内按倒波动率加权 (防止 30Y 国债高波绑架防御端)
-    bond_assets = [a for a in assets if a.category == "bond"]
+    bond_assets = [a for a in assets if a.category == "bond" and active[key_to_idx[a.key]]]
     if bond_assets and cfg.bond_base_weight > 0:
         bond_iv = {
             a.key: 1.0 / max(float(vols[key_to_idx[a.key]]), cfg.bond_vol_floor)
@@ -616,8 +696,12 @@ def compute_layer1_target_weights(
     # 4) 组合事前年化波动率估算 & 目标波动率锁波 (6%-8%, 锚定 target_vol)
     w_vec = np.array([base_weights[a.key] for a in assets], dtype=np.float64)
     # 现金/短债不计入事前风险缩放前权重, 先算风险+中长债组合的事前波动率
-    cov = np.atleast_2d(np.cov(returns_window, rowvar=False, ddof=1)) * TRADING_DAYS_PER_YEAR
+    cov = np.atleast_2d(np.cov(clean_rets, rowvar=False, ddof=1)) * TRADING_DAYS_PER_YEAR
     cov = np.where(np.isfinite(cov), cov, 0.0)
+    if not np.all(active):
+        inactive_idx = np.where(~active)[0]
+        cov[inactive_idx, :] = 0.0
+        cov[:, inactive_idx] = 0.0
     var_pre = float(w_vec @ cov @ w_vec)
     ex_ante_vol = math.sqrt(max(var_pre, 0.0))
 
@@ -676,14 +760,26 @@ def compute_trend_multipliers(
         if spec.category != "risk":
             continue
         p = panel.prices[:, col_idx]
-        # 严格因果滚动均值 (t 日仅含 [t-win+1 .. t])
-        csum = np.concatenate([[0.0], np.cumsum(np.nan_to_num(p, nan=0.0))])
+        # 严格因果滚动均值 (t 日仅含 [t-win+1 .. t], 且窗口内必须全部有效非 NaN)
+        valid_f = np.isfinite(p) & (p > 0)
+        csum = np.concatenate([[0.0], np.cumsum(np.where(valid_f, p, 0.0))])
+        ccnt = np.concatenate([[0], np.cumsum(valid_f.astype(np.int64))])
         ma_fast = np.full(n, np.nan, dtype=np.float64)
         ma_slow = np.full(n, np.nan, dtype=np.float64)
         if n >= cfg.ma_fast:
-            ma_fast[cfg.ma_fast - 1 :] = (csum[cfg.ma_fast :] - csum[: n - cfg.ma_fast + 1]) / cfg.ma_fast
+            cnt_f = ccnt[cfg.ma_fast :] - ccnt[: n - cfg.ma_fast + 1]
+            ma_fast[cfg.ma_fast - 1 :] = np.where(
+                cnt_f == cfg.ma_fast,
+                (csum[cfg.ma_fast :] - csum[: n - cfg.ma_fast + 1]) / cfg.ma_fast,
+                np.nan,
+            )
         if n >= cfg.ma_slow:
-            ma_slow[cfg.ma_slow - 1 :] = (csum[cfg.ma_slow :] - csum[: n - cfg.ma_slow + 1]) / cfg.ma_slow
+            cnt_s = ccnt[cfg.ma_slow :] - ccnt[: n - cfg.ma_slow + 1]
+            ma_slow[cfg.ma_slow - 1 :] = np.where(
+                cnt_s == cfg.ma_slow,
+                (csum[cfg.ma_slow :] - csum[: n - cfg.ma_slow + 1]) / cfg.ma_slow,
+                np.nan,
+            )
 
         if spec.is_qdii:
             state = 1.0
@@ -891,8 +987,8 @@ def run_backtest(
 
     # 预计算所有资产日收益率矩阵 (仅用于提取 [t-vol_window+1 .. t] 的历史窗口)
     daily_rets_all = np.zeros_like(prices)
-    daily_rets_all[1:] = prices[1:] / prices[:-1] - 1.0
-    daily_rets_all = np.where(np.isfinite(daily_rets_all), daily_rets_all, 0.0)
+    valid_pair = np.isfinite(prices[1:]) & np.isfinite(prices[:-1]) & (prices[:-1] > 0.0)
+    daily_rets_all[1:] = np.where(valid_pair, np.divide(prices[1:], prices[:-1], out=np.ones_like(prices[1:]), where=valid_pair) - 1.0, 0.0)
 
     # 预计算严格因果的趋势系数矩阵
     trend_matrix = compute_trend_multipliers(panel, assets, cfg)
@@ -905,8 +1001,9 @@ def run_backtest(
     free_cash = 0.0
     pending_orders: list[PendingOrder] = []
 
-    # 记录每只资产上次下单时的趋势档位 (用于判断"档位变化")
+    # 记录每只资产上次下单时的趋势档位 (用于判断"档位变化") & 历史上是否已进入活跃池 (用于中途新上市资产首次建仓)
     last_tier: dict[str, float] = {a.key: -1.0 for a in assets if a.category == "risk"}
+    ever_active: set[str] = set()
 
     # 第三层熔断状态
     cb_active = False
@@ -941,12 +1038,15 @@ def run_backtest(
     total_turnover_sell = 0.0
     port_daily_rets: list[float] = []
 
+    def _holding_value(asset_key: str, t_idx: int) -> float:
+        sh = _total_shares(lots[asset_key])
+        if sh <= 1e-12:
+            return 0.0
+        return sh * float(prices[t_idx, key_to_idx[asset_key]])
+
     def _portfolio_nav(t_idx: int) -> float:
         reserved = sum(o.cash_amount for o in pending_orders if o.side == "BUY" and o.funded)
-        holdings = sum(
-            _total_shares(lots[a.key]) * float(prices[t_idx, key_to_idx[a.key]])
-            for a in assets
-        )
+        holdings = sum(_holding_value(a.key, t_idx) for a in assets)
         return free_cash + reserved + holdings
 
     def _fund_from_short_bond(amount: float, t_idx: int) -> float:
@@ -1107,7 +1207,7 @@ def run_backtest(
         out_nav[step] = nav_now
         out_dd[step] = true_dd
         for a in assets:
-            val = _total_shares(lots[a.key]) * float(prices[t, key_to_idx[a.key]])
+            val = _holding_value(a.key, t)
             out_weights[a.key][step] = val / nav_now if nav_now > 0 else 0.0
             out_trends[a.key][step] = float(trend_matrix[t, key_to_idx[a.key]])
         out_cb_active[step] = cb_active
@@ -1217,8 +1317,18 @@ def run_backtest(
             continue
 
         # 4b) 计算第一层 + 第二层 + 第三层目标权重
+        win_prices = prices[t - cfg.vol_window : t + 1]
+        active_mask = np.all(np.isfinite(win_prices) & (win_prices > 0.0), axis=0)
+        # 识别中途新上市且首次满 60 日预热的资产, 在该周评日触发所属风险桶的一次性纳入再平衡
+        newly_active_sleeves: set[str] = set()
+        for a in assets:
+            if active_mask[key_to_idx[a.key]] and a.key not in ever_active:
+                ever_active.add(a.key)
+                if step > 0 and a.category != "cash":
+                    newly_active_sleeves.add(a.sleeve)
+
         ret_win = daily_rets_all[t - cfg.vol_window + 1 : t + 1]
-        base_w, ex_vol = compute_layer1_target_weights(ret_win, assets, cfg)
+        base_w, ex_vol = compute_layer1_target_weights(ret_win, assets, cfg, active_mask=active_mask)
         out_ex_ante_vol[step] = ex_vol
 
         target_w: dict[str, float] = {}
@@ -1250,10 +1360,7 @@ def run_backtest(
 
         # 4c) 估算当前有效仓位 (含已有挂单), 避免在途重复下单
         pending_keys = {o.asset_key for o in pending_orders}
-        curr_val: dict[str, float] = {
-            a.key: _total_shares(lots[a.key]) * float(prices[t, key_to_idx[a.key]])
-            for a in assets
-        }
+        curr_val: dict[str, float] = {a.key: _holding_value(a.key, t) for a in assets}
 
         sell_requests: list[tuple[AssetSpec, float, str]] = []
         buy_requests: list[tuple[AssetSpec, float, str]] = []
@@ -1275,9 +1382,11 @@ def run_backtest(
                 and abs(t_mult - last_tier[a.key]) > 1e-9
             )
             is_initial = step == 0
-            # 熔断减半/恢复强制触发风险资产调仓; 常规例行评估要求偏离 >= 5% 或档位变化
+            is_sleeve_entry = a.sleeve in newly_active_sleeves
+            # 熔断减半/恢复强制触发风险资产调仓; 新资产首次纳桶按目标步进; 常规要求偏离 >= 5% 或档位变化
             should_trade = (
                 is_initial
+                or is_sleeve_entry
                 or (cb_changed_today and a.category == "risk")
                 or tier_changed
                 or abs(drift) >= cfg.drift_threshold
@@ -1294,7 +1403,23 @@ def run_backtest(
             reason = (
                 "circuit_breaker"
                 if cb_just_triggered and a.category == "risk"
-                else ("cb_recover" if cb_changed_today and a.category == "risk" else ("tier_change" if tier_changed else ("initial" if is_initial else "drift>=5%")))
+                else (
+                    "cb_recover"
+                    if cb_changed_today and a.category == "risk"
+                    else (
+                        "tier_change"
+                        if tier_changed
+                        else (
+                            "initial"
+                            if is_initial
+                            else (
+                                "new_asset_entry"
+                                if is_sleeve_entry and abs(drift) < cfg.drift_threshold
+                                else "drift>=5%"
+                            )
+                        )
+                    )
+                )
             )
             if delta_rmb < 0:
                 sell_requests.append((a, -delta_rmb, reason))

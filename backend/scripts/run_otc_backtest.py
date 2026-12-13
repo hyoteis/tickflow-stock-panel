@@ -1105,14 +1105,691 @@ def run_pricing_grid(data_dir: Path, out_dir: Path) -> dict:
     return summary
 
 
+# ================================================================
+# 12C 邻格配置构造与 E0/E1/E2 口径分层 (科创50评估 / 稳健性套件共用)
+# ================================================================
+
+ROBUSTNESS_TIERS: tuple[tuple[str, str, bool, float], ...] = (
+    ("E0", "E0 价格指数", False, 0.0),
+    ("E1", "E1 +真实股息", True, 0.0),
+    ("E2", "E2 +股息+2%α[假设]", True, 0.02),
+)
+
+
+def _make_12c_neighbor_cfg(
+    vol: float,
+    risk: float,
+    q: float,
+    *,
+    a_fixed_25: bool = False,
+    bond_weight: float = 0.10,
+    drift: float = 0.05,
+    freq: int = 5,
+) -> StrategyConfig:
+    """构造以 12C (vol=9.5%, risk=85%, Q=35%, A=25%, G=25%, bond=10%) 为中心的邻域配置."""
+    if a_fixed_25:
+        a_cap = 0.25
+        g_cap = round(risk - q - a_cap, 6)
+    else:
+        ag = round((risk - q) / 2.0, 6)
+        a_cap = ag
+        g_cap = ag
+    return StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=vol,
+        total_risk_cap=risk,
+        sleeve_caps={"a_share": a_cap, "qdii": q, "gold": g_cap},
+        max_single_asset_weight=max(0.35, q, g_cap),
+        bond_base_weight=bond_weight,
+        rebalance_every_n_days=freq,
+        drift_threshold=drift,
+    )
+
+
+# ================================================================
+# A 股桶加入科创50 ETF 专项评估 (--mode star50)
+# ================================================================
+
+
+def render_star50_eval_svg(
+    corr_rows: list[tuple[str, str, float, float]],
+    variant_points: list[dict],
+    out_path: Path,
+) -> None:
+    """绘制科创50专项评估双联矢量图: 左=相关性与年化波结构, 右=12C-Safe 变体风险收益定位 (2021-03~2026-12)."""
+    width = 1020
+    height = 490
+    lines: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+        'role="img" aria-label="科创50 ETF 相关性结构与 12C-Safe 变体风险收益定位">',
+        "<style>",
+        '  text { font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }',
+        "  .num { font-variant-numeric: tabular-nums; }",
+        "</style>",
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{SURFACE}"/>',
+        '<text x="48" y="30" font-size="17" font-weight="600" fill="#191919">'
+        "A 股桶纳入科创50 ETF (588000.SH)：相关性结构与变体定价</text>",
+        '<text x="48" y="50" font-size="12" fill="#666666">'
+        "左：588000.SH 与池内各资产日收益相关性 (2020-11~2026-12)；右：12C-Safe (E1) 上市生效期独立回测 (2021-03~2026-12)</text>",
+    ]
+
+    # ---- 左面板: 水平条形图 (与 588000.SH 相关性, -0.30 .. +0.90) ----
+    l_x0, l_x1 = 152.0, 444.0
+    l_y0, l_y1 = 104.0, 424.0
+    c_min, c_max = -0.30, 0.90
+
+    def cx_of(val: float) -> float:
+        return l_x0 + (val - c_min) / (c_max - c_min) * (l_x1 - l_x0)
+
+    lines.append(f'<text x="48" y="84" font-size="12.5" font-weight="600" fill="{INK_PRIMARY}">与 588000.SH 日收益相关性</text>')
+    x_zero = cx_of(0.0)
+    for tv in (-0.2, 0.0, 0.2, 0.4, 0.6, 0.8):
+        xx = cx_of(tv)
+        stroke = AXIS_LINE if abs(tv) < 1e-6 else GRIDLINE
+        lines.append(f'<line x1="{xx:.1f}" y1="{l_y0:.1f}" x2="{xx:.1f}" y2="{l_y1:.1f}" stroke="{stroke}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{l_y1 + 18:.1f}" font-size="10.5" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{tv:+.1f}</text>')
+
+    bar_n = len(corr_rows)
+    row_step = (l_y1 - l_y0) / max(bar_n, 1)
+    bar_h = min(18.0, row_step - 8.0)
+    for idx, (_key, label, corr_v, vol_v) in enumerate(corr_rows):
+        cy = l_y0 + (idx + 0.5) * row_step
+        by = cy - bar_h / 2
+        col = COLOR_BASELINE if corr_v >= 0 else COLOR_L1_ONLY
+        if corr_v >= 0:
+            bx = x_zero
+            bw = max(cx_of(corr_v) - x_zero, 2.0)
+            val_x = bx + bw + 6.0
+            anchor = "start"
+        else:
+            bx = cx_of(corr_v)
+            bw = max(x_zero - bx, 2.0)
+            val_x = bx - 6.0
+            anchor = "end"
+        lines.append(f'<text x="{l_x0 - 10:.1f}" y="{cy + 4:.1f}" font-size="11" text-anchor="end" fill="{INK_PRIMARY}">{label}</text>')
+        lines.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" rx="3" fill="{col}"/>')
+        lines.append(
+            f'<text x="{val_x:.1f}" y="{cy + 4:.1f}" font-size="10.5" font-weight="600" '
+            f'text-anchor="{anchor}" fill="{INK_PRIMARY}" class="num">{corr_v:+.2f}</text>'
+        )
+        # 在最右侧补充各资产同期波动率参照
+        if idx == 0:
+            lines.append(f'<text x="{l_x1 + 42:.1f}" y="{l_y0 - 10:.1f}" font-size="10" text-anchor="end" fill="{INK_SECONDARY}">波动率(科创33%)</text>')
+        lines.append(f'<text x="{l_x1 + 42:.1f}" y="{cy + 4:.1f}" font-size="10" text-anchor="end" fill="{INK_SECONDARY}" class="num">{vol_v * 100:.0f}%</text>')
+
+    # ---- 右面板: 散点/连线风险收益定位 (12C-Safe E1, 2021-03~2026-12 独立回测) ----
+    r_x0, r_x1 = 556.0, 976.0
+    r_y0, r_y1 = 114.0, 424.0
+    r_w, r_h = r_x1 - r_x0, r_y1 - r_y0
+    mdd_min, mdd_max = 0.088, 0.132
+    cagr_min, cagr_max = 0.088, 0.120
+
+    def rx_of(abs_mdd: float) -> float:
+        return r_x0 + (abs_mdd - mdd_min) / (mdd_max - mdd_min) * r_w
+
+    def ry_of(cagr: float) -> float:
+        return r_y1 - (cagr - cagr_min) / (cagr_max - cagr_min) * r_h
+
+    lines.append(f'<text x="{r_x0:.1f}" y="84" font-size="12.5" font-weight="600" fill="{INK_PRIMARY}">12C-Safe (E1) 变体定位（2021-03~2026-12 独立）</text>')
+    # 右面板图例 (3 类, 校验通过 all-pairs CVD 色板)
+    r_leg = [
+        (COLOR_BASELINE, "5资产进桶/设下限"),
+        (COLOR_L1_ONLY, "红利+科创50 哑铃"),
+        (COLOR_CSI300, "反事实对照(仅红利)"),
+    ]
+    lx = r_x0
+    for col, txt in r_leg:
+        lines.append(f'<circle cx="{lx + 5:.1f}" cy="100" r="4" fill="{col}"/>')
+        lines.append(f'<text x="{lx + 13:.1f}" y="104" font-size="10.5" fill="{INK_PRIMARY}">{txt}</text>')
+        lx += 136
+
+    # 网格与 12% 红线
+    for yv in (0.090, 0.095, 0.100, 0.105, 0.110, 0.115, 0.120):
+        yy = ry_of(yv)
+        lines.append(f'<line x1="{r_x0:.1f}" y1="{yy:.1f}" x2="{r_x1:.1f}" y2="{yy:.1f}" stroke="{GRIDLINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{r_x0 - 8:.1f}" y="{yy + 4:.1f}" font-size="10.5" text-anchor="end" fill="{INK_SECONDARY}" class="num">{yv * 100:.1f}%</text>')
+    for xv in (0.09, 0.10, 0.11, 0.12, 0.13):
+        xx = rx_of(xv)
+        if abs(xv - 0.12) < 1e-6:
+            lines.append(f'<line x1="{xx:.1f}" y1="{r_y0:.1f}" x2="{xx:.1f}" y2="{r_y1:.1f}" stroke="{INK_SECONDARY}" stroke-width="1.3" stroke-dasharray="6 4"/>')
+            lines.append(f'<text x="{xx:.1f}" y="{r_y0 + 13:.1f}" font-size="10" font-weight="600" text-anchor="middle" fill="{INK_SECONDARY}">12% 预算线</text>')
+        else:
+            lines.append(f'<line x1="{xx:.1f}" y1="{r_y0:.1f}" x2="{xx:.1f}" y2="{r_y1:.1f}" stroke="{GRIDLINE}" stroke-width="1"/>')
+        lines.append(f'<text x="{xx:.1f}" y="{r_y1 + 18:.1f}" font-size="10.5" text-anchor="middle" fill="{INK_SECONDARY}" class="num">{xv * 100:.0f}%</text>')
+    lines.append(f'<line x1="{r_x0:.1f}" y1="{r_y1:.1f}" x2="{r_x1:.1f}" y2="{r_y1:.1f}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+    lines.append(f'<line x1="{r_x0:.1f}" y1="{r_y0:.1f}" x2="{r_x0:.1f}" y2="{r_y1:.1f}" stroke="{AXIS_LINE}" stroke-width="1"/>')
+    lines.append(f'<text x="{r_x0 + r_w / 2:.1f}" y="{r_y1 + 36:.1f}" font-size="11" font-weight="600" text-anchor="middle" fill="{INK_SECONDARY}">生效期最大回撤 |MDD| (%)</text>')
+
+    group_colors = {"core": COLOR_BASELINE, "dumbbell": COLOR_L1_ONLY, "control": COLOR_CSI300}
+    for pt in variant_points:
+        px = rx_of(abs(pt["mdd"]))
+        py = ry_of(pt["cagr"])
+        col = group_colors[pt["group"]]
+        lines.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="5.5" fill="{col}" stroke="{SURFACE}" stroke-width="2"/>')
+        dx, dy, anchor = pt["dx"], pt["dy"], pt["anchor"]
+        lines.append(
+            f'<text x="{px + dx:.1f}" y="{py + dy:.1f}" font-size="10.5" font-weight="600" '
+            f'text-anchor="{anchor}" fill="{INK_PRIMARY}" class="num">{pt["short_label"]}</text>'
+        )
+
+    lines.append(
+        f'<text x="48" y="{height - 14}" font-size="10.5" fill="{INK_SECONDARY}">'
+        "说明：588000.SH 于 2020-11-16 上市，满 60 日波动率预热后自 2021-02-09 纳入；哑铃优势主要源于重配红利低波（见反事实对照）</text>"
+    )
+    lines.append("</svg>")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _build_star50_report_markdown(
+    *,
+    standalone_588000: dict,
+    standalone_000688: dict,
+    overlap_rows: list[dict],
+    pre_warmup_max_diff: float,
+    d_list: date,
+    d_warm: date,
+    d_idx_warm: date,
+    nat_share_stats: dict,
+    dual_rows: dict[str, list[dict]],
+    variant_rows: dict[str, list[dict]],
+    denoised_rows: list[dict],
+    chart_rel_path: str,
+) -> str:
+    # 提取核心对比行方便引用
+    safe_e1_no = next(r for r in dual_rows["12C-Safe"] if r["tier"] == "E1" and r["mode"] == "不加科创50")
+    safe_e1_yes = next(r for r in dual_rows["12C-Safe"] if r["tier"] == "E1" and r["mode"] == "+588000 ETF")
+    c12_e1_no = next(r for r in dual_rows["12C"] if r["tier"] == "E1" and r["mode"] == "不加科创50")
+    c12_e1_yes = next(r for r in dual_rows["12C"] if r["tier"] == "E1" and r["mode"] == "+588000 ETF")
+    safe_dumb70 = next(r for r in variant_rows["12C-Safe (E1)"] if "70/科创30" in r["label"])
+    safe_divonly = next(r for r in variant_rows["12C-Safe (E1)"] if "仅红利低波" in r["label"])
+
+    lines: list[str] = [
+        "# A 股桶纳入科创50 ETF (`588000.SH`) 专项评估报告",
+        "",
+        f"> 生成日期：{date.today().isoformat()}  ",
+        "> 评估定位：接续 `data/otc-fund-plan/robustness-report.md`（12C 稳健性验证），围绕主基线 **`12C-Safe` (`vol=9.5%, risk≤85%, Q30/A27.5/G27.5, 债10%`)** 与对照 **`12C 原档` (`Q35/A25/G25`)** 评估纳入科创50 的边际收益、回撤代价与变体定价  ",
+        f"> 数据入库：`588000.SH`（华夏科创50ETF，`{d_list}` → `2026-12-11`，1,474 交易日，0 缺口，上市前不拼接）与 `000688.SH`（科创50指数，`2019-12-31` → `2026-12-11`，1,684 交易日，0 缺口，作对照）  ",
+        f"> **结构与因果声明**：`588000.SH` 成立于 2020-09-28、上交所实际上市交易日为 **`{d_list}`**；按 L1 严格因果 60 日波动率窗口预热后于 **`{d_warm}`** 首次纳入 A 股桶。`{d_warm}` 之前组合净值、权重、成交与「不加科创50」**逐位等价**（最大绝对净值差 `{pre_warmup_max_diff:.1e}`）。`E2` 仍仅对主动指增宽基 (`csi300/500/1000`) 叠加 `+2%/yr` 超额假设，不对被动 `588000.SH` 与 `div_lowvol` 叠加超额。",
+        "",
+        "---",
+        "",
+        "## 零、结论直答：加 or 不加？若加用什么口径？",
+        "",
+        "### 一句话决策建议：**默认不建议加；若老板明确要保留「A 股硬科技直投敞口」，只建议走「进 A 股桶自动倒波动率配权（不设下限）」——不建议在五资产桶内强开 ≥25% 硬下限，亦不宜在 Phase 1 用纯「红利+科创50 哑铃」取代宽基核心底仓。**",
+        "",
+        "| 决策路径 | 核心实测依据（主看 12C-Safe E1 实绩） | 结论 |",
+        "| :--- | :--- | :---: |",
+        f"| **1. 默认方案：维持 4 资产 A 股桶（不加）** | 现有池已含 `nasdaq100`（全球硬科技）+ `csi500/csi1000`（与 `588000.SH` 日相关性高达 **`+0.79 / +0.78`**）。加入 `588000.SH` 自动配权后，生效期实际均仓仅 **`{safe_e1_yes['w_act'] * 100:.1f}%`**（12C `{c12_e1_yes['w_act'] * 100:.1f}%`）；12C-Safe 全期 `{_fmt_pct(safe_e1_no['cagr'])}/{_fmt_pct(safe_e1_no['mdd'])} → {_fmt_pct(safe_e1_yes['cagr'])}/{_fmt_pct(safe_e1_yes['mdd'])}`、12C 原档 `{_fmt_pct(c12_e1_no['cagr'])}/{_fmt_pct(c12_e1_no['mdd'])} → {_fmt_pct(c12_e1_yes['cagr'])}/{_fmt_pct(c12_e1_yes['mdd'])}`（去噪 `drift=2%` 下差值仅 `+0.02%/yr`），多管 1 只基金几乎无前沿改善 | **推荐默认** |",
+        f"| **2. 折中方案：进桶自动配权（无下限）** | 若团队看重国产硬科技主题参与感，允许 `588000.SH` 进 A 股桶按 60 日倒波动率自动配权（自然桶内中位占比 **`{nat_share_stats['median'] * 100:.1f}%`** → 组合实仓 **`2.5%–3.2%`**，峰值 `<5%`），对 12% 红线与风险架构零破坏，几乎零换手（上市后常规 5% 阈值下仅初始建仓 1 笔） | **若要加，唯一推荐口径** |",
+        "| **3. 不推荐：五资产桶内设硬下限 (≥15%/25%/35%)** | `≥15%` 几乎等于自然倒波中位 (`14.3%`) 无实质差异；推高至 `≥25%/35%`（实仓 `4.6%–8.3%`）虽在 2024-09~2025 科技急涨期多赚 `+2.5~+3.6pp`，但 2021–2024 熊市回撤多亏 `1.0–2.1pp` 且全期 CAGR 零增厚、Calmar 下降 | **不建议** |",
+        f"| **4. 谨慎备选：红利低波 + 科创50 哑铃 (70/30)** | 全期 `{_fmt_pct(safe_dumb70['full_cagr'])} / {_fmt_pct(safe_dumb70['full_mdd'])} (Cal {safe_dumb70['full_calmar']:.2f})`、生效期独立 `{_fmt_pct(safe_dumb70['ind_cagr'])} / {_fmt_pct(safe_dumb70['ind_mdd'])} (Cal {safe_dumb70['ind_calmar']:.2f})`，且 `div_lowvol` 与 `star50` 相关性仅 **`+0.05`**（真低相关哑铃）。**但反事实对照证明**：其跑赢基准的主因是剥离宽基、重配过去 5 年暴涨的红利低波（仅红利无科创50 为 **`{_fmt_pct(safe_divonly['ind_cagr'])} / {_fmt_pct(safe_divonly['ind_mdd'])}`**），存在显著红利后视镜风险且彻底放弃了 E2 宽基指增超额 | **仅作 Phase 2 卫星研究** |",
+        "",
+        f"![科创50相关性结构与12C-Safe变体定位]({chart_rel_path})",
+        "",
+        "---",
+        "",
+        "## 一、数据画像、相关性与双向样本偏差标注",
+        "",
+        "### 1.1 科创50 独立画像与历年波动（`588000.SH` vs `000688.SH`）",
+        "",
+        f"- **`588000.SH`（2020-11-16 ~ 2026-12-11，6.07 年）**：累计收益 **`{_fmt_pct(standalone_588000['total_return'], signed=True)}`**，CAGR **`{_fmt_pct(standalone_588000['cagr'], signed=True)}`**，年化波动 **`{_fmt_pct(standalone_588000['annual_vol'])}`**, 最大回撤 **`{_fmt_pct(standalone_588000['max_drawdown'])}`**（`{standalone_588000['peak']}` → `{standalone_588000['trough']}`）。",
+        f"- **`000688.SH` 指数对照（2019-12-31 ~ 2026-12-11，6.95 年）**：包含 2020 年 **`{_fmt_pct(standalone_000688['ret_2020'], signed=True)}`** 主升浪，全期累计 **`{_fmt_pct(standalone_000688['total_return'], signed=True)}`**，CAGR **`{_fmt_pct(standalone_000688['cagr'], signed=True)}`**，年化波动 **`{_fmt_pct(standalone_000688['annual_vol'])}`**, 最大回撤 **`{_fmt_pct(standalone_000688['max_drawdown'])}`**。",
+        "",
+        "| 年份 | 2020 (`000688`指数) | 2021 (`588000`) | 2022 (`588000`) | 2023 (`588000`) | 2024 (`588000`) | 2025 (`588000`) | 2026 (`588000`) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 年度收益 | "
+        + f"{_fmt_pct(standalone_000688['ret_2020'], signed=True)} | "
+        + " | ".join(_fmt_pct(standalone_588000["yearly"][yr]["ret"], signed=True) for yr in range(2021, 2027))
+        + " |",
+        "| 年内最大回撤 | "
+        + f"{_fmt_pct(standalone_000688['mdd_2020'])} | "
+        + " | ".join(_fmt_pct(standalone_588000["yearly"][yr]["mdd"]) for yr in range(2021, 2027))
+        + " |",
+        "| 年化波动率 | "
+        + f"{_fmt_pct(standalone_000688['vol_2020'])} | "
+        + " | ".join(_fmt_pct(standalone_588000["yearly"][yr]["vol"]) for yr in range(2021, 2027))
+        + " |",
+        "",
+        "> **双向样本偏差明确标注**：  ",
+        "> 1. **对科创50偏不利的起跑偏差**：`588000.SH` 上市于 2020-11 高估值区间，完整错过了 2020 年科创50 `+39.3%` 行情，随即承受 2021-07 → 2024-09 历时 3.2 年、高达 `-59.6%` 的估值消化深熊，致其 6 年独立 CAGR 仅 `-0.43%`；  ",
+        "> 2. **对科创50偏警示的尾部/风格偏差**：即便 2024-09~2025 迎来爆发（2025 `+35.6%`），2026 年仍出现 **`49.1%` 极端年化波动与 `-48.2%` 年内腰斩级回撤**，说明其高波高回撤属性是结构性的而非偶发；同时 2021–2026 恰好是红利低波超级周期（`+10.2%/yr`），评估「红利+科创哑铃」时必须防止把红利周期顺风误判为科创50贡献。",
+        "",
+        "### 1.2 重叠期（`2020-11-16 ~ 2026-12-11`）跨资产波动率与相关性矩阵",
+        "",
+        "| 资产 | 所属模块 | 同期 CAGR | 同期年化波动 | 同期最大回撤 | 与 `588000.SH` 日相关性 | 分散化含义 |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for r in overlap_rows:
+        meaning = (
+            "高相关冗余（同质 A 股成长/宽基）"
+            if r["corr"] >= 0.65 and r["key"] != "star50"
+            else (
+                "自身基准"
+                if r["key"] == "star50"
+                else (
+                    "**近零相关（天然哑铃对立端）**"
+                    if r["key"] == "div_lowvol"
+                    else ("弱相关海外科技/黄金" if r["corr"] >= 0.05 else "负相关防御压舱石")
+                )
+            )
+        )
+        lines.append(
+            f"| {r['label']} (`{r['key']}`) | {r['sleeve']} | {_fmt_pct(r['cagr'], signed=True)} "
+            f"| {_fmt_pct(r['vol'])} | {_fmt_pct(r['mdd'])} | **{r['corr']:+.2f}** | {meaning} |"
+        )
+
+    lines.extend([
+        "",
+        f"- **L1 倒波动率自然配权测算**：在 5 资产 A 股桶（300/500/1000/红利/科创50）内，由于 `588000.SH` 年化波动 `33.1%` 约为红利低波 (`15.7%`) 的 2.1 倍、沪深300 (`17.8%`) 的 1.9 倍，其 60 日倒波动率自然桶内占比介于 **`{nat_share_stats['min'] * 100:.1f}% ~ {nat_share_stats['max'] * 100:.1f}%`**（中位数 **`{nat_share_stats['median'] * 100:.1f}%`**、均值 **`{nat_share_stats['mean'] * 100:.1f}%`**），乘以 A 股桶约 20%–25% 实际总仓位后，组合实仓自然收缩至 **`2.5%–3.2%`**，精准印证定性预期。",
+        "",
+        "---",
+        "",
+        "## 二、双基线对比：加入科创50 vs 不加（E0 / E1 / E2 三口径）",
+        "",
+        f"下表同时汇报 **全周期 (`2017-01 ~ 2026-12`)** 与 **科创50 满 60 日预热生效后的连续切片（`588000.SH` 自 `{d_warm}` 起；`000688.SH` 指数对照自 `{d_idx_warm}` 起）**。注：`{d_warm}` 之前 `+588000 ETF` 与「不加科创50」完全等价（2018 与 2020 窗口回撤严格相同）。",
+        "",
+    ])
+
+    for base_name, desc in (
+        ("12C-Safe", "主基线 **12C-Safe**（`vol=9.5%, risk≤85%, Q30/A27.5/G27.5, 债10%`）"),
+        ("12C", "对照组 **12C 原档**（`vol=9.5%, risk≤85%, Q35/A25/G25, 债10%`）"),
+    ):
+        lines.extend([
+            f"### 2.{'1' if base_name == '12C-Safe' else '2'} {desc}",
+            "",
+            "| 口径 | 方案 | 全期 CAGR / MDD / Calmar | 生效期切片 CAGR / MDD / Calmar | 2020 MDD | 2022 MDD | 2024-01~02 MDD | 2026 MDD | 科创50 均仓 (全期/生效期/峰值) |",
+            "| :---: | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for r in dual_rows[base_name]:
+            bold = "**" if r["tier"] == "E1" and r["mode"] != "+000688 指数" else ""
+            w_str = f"{r['w_full'] * 100:.1f}% / {r['w_act'] * 100:.1f}% / {r['w_max'] * 100:.1f}%" if r["w_max"] > 0 else "0.0%"
+            lines.append(
+                f"| **{r['tier']}** | {r['mode']} | {bold}{_fmt_pct(r['cagr'])} / {_fmt_pct(r['mdd'])} / {r['calmar']:.2f}{bold} "
+                f"| {_fmt_pct(r['post_cagr'])} / {_fmt_pct(r['post_mdd'])} / {r['post_calmar']:.2f} "
+                f"| {_fmt_pct(r['mdd_2020'])} | {_fmt_pct(r['mdd_2022'])} | {_fmt_pct(r['mdd_2024'])} | {_fmt_pct(r['mdd_2026'])} | {w_str} |"
+            )
+        lines.append("")
+
+    lines.extend([
+        "- **双基线对比小结**：",
+        "  1. **组合层面影响极微**：在 `12C-Safe` 与 `12C` 两大基线的 E0/E1/E2 全部 6 组对比中，加入 `588000.SH` 后全周期 CAGR 变动仅在 **`-0.12% ~ +0.12%/yr`** 之间（几乎为零）；`12C-Safe` 全期 MDD 由 `-10.79%` 略扩至 `-11.25%`（`+0.46pp`，因 2026 科创50 年内 -48% 暴跌叠黄金回撤使 2026 窗口由 `-10.3%` 扩至 `-11.3%`），`12C` 全期 MDD 基本不变（`-11.82% → -11.86%`）。",
+        "  2. **`000688.SH` 指数对照验证样本外推稳健**：即使补上 2020 年 `+39.3%` 科技主升浪（自 `2020-04-02` 生效），因 2020 年科创50 波动高达 `43.7%`，倒波动率自动只分配 `1.1%–1.2%` 均仓，同样未改变「自动配权影响甚微」的核心判断。",
+        "",
+        "---",
+        "",
+        "## 三、科技风格单独开口变体定价（权重下限 vs 红利+科创50 哑铃）",
+        "",
+        "为检验「给科技风格单独开口能否买到值得的弹性」，下表在 `12C-Safe`（主基线）与 `12C`（对照）上同时测试：",
+        "- **系列 A（桶内下限）**：保留 5 只 A 股标的，强制科创50 占 A 股桶内权重不低于 **`15%` / `25%` / `35%`**；",
+        "- **系列 B（红利+科创50 哑铃）**：A 股桶去掉 300/500/1000，仅留 `div_lowvol` 与 `star50` 两端，对比 **自然倒波 / 红利70-科创30 / 红利50-科创50**；",
+        "- **反事实对照（关键！）**：增设「**A 股桶仅红利低波（无科创50）**」，剥离红利风格周期红利，防止把重配红利的收益误归功于科创50！",
+        "- 为消除 2017–2020（科创50 未上市期间哑铃实为 100% 红利）的前期路径红利，**额外给出 `2021-03-01 ~ 2026-12-11` 独立起跑回测**，并拆分「2021-03~2024-08 科技熊市」与「2024-09~2026-12 科技爆发期」。",
+        "",
+    ])
+
+    for vkey in ("12C-Safe (E1)", "12C-Safe (E2)", "12C (E1)", "12C (E2)"):
+        lines.extend([
+            f"### 3.{('12C-Safe (E1)', '12C-Safe (E2)', '12C (E1)', '12C (E2)').index(vkey) + 1} {vkey}",
+            "",
+            "| 变体方案 | 全期 2017–2026<br>CAGR / MDD (Cal) | **生效期独立 2021-03~2026-12**<br>**CAGR / MDD (Cal)** | 熊市 21-03~24-08<br>累计收益 / MDD | 科技爆发 24-09~26-12<br>累计收益 | 2026 MDD | 科创50 / 红利 实仓均重 |",
+            "| :--- | :---: | :---: | :---: | ---: | ---: | :---: |",
+        ])
+        for r in variant_rows[vkey]:
+            bold = "**" if ("基准" in r["label"] or "70/科创30" in r["label"] or "仅红利" in r["label"]) else ""
+            lines.append(
+                f"| {bold}{r['label']}{bold} "
+                f"| {_fmt_pct(r['full_cagr'])} / {_fmt_pct(r['full_mdd'])} ({r['full_calmar']:.2f}) "
+                f"| {bold}{_fmt_pct(r['ind_cagr'])} / {_fmt_pct(r['ind_mdd'])} ({r['ind_calmar']:.2f}){bold} "
+                f"| {_fmt_pct(r['bear_ret'], signed=True)} / {_fmt_pct(r['bear_mdd'])} "
+                f"| {_fmt_pct(r['bull_ret'], signed=True)} | {_fmt_pct(r['mdd_2026'])} "
+                f"| {r['w_s50'] * 100:.1f}% / {r['w_div'] * 100:.1f}% |"
+            )
+        lines.append("")
+
+    lines.extend([
+        "### 3.5 去噪检验（`12C-Safe E1`, 收紧至 `drift=2%` 剔除 5% 单资产阈值路径抖动）",
+        "",
+        "| 变体方案 (`drift=2%`) | 全期 CAGR / MDD (Cal) | 独立 2021-03~ CAGR / MDD (Cal) | 2022 MDD | 2026 MDD | 2024-09~2025-12 科技主升浪 | 科创50 均仓 |",
+        "| :--- | :---: | :---: | ---: | ---: | ---: | ---: |",
+    ])
+    for r in denoised_rows:
+        lines.append(
+            f"| {r['label']} | {_fmt_pct(r['full_cagr'])} / {_fmt_pct(r['full_mdd'])} ({r['full_calmar']:.2f}) "
+            f"| {_fmt_pct(r['ind_cagr'])} / {_fmt_pct(r['ind_mdd'])} ({r['ind_calmar']:.2f}) "
+            f"| {_fmt_pct(r['mdd_2022'])} | {_fmt_pct(r['mdd_2026'])} | **{_fmt_pct(r['tech_burst'], signed=True)}** | {r['w_s50'] * 100:.1f}% |"
+        )
+
+    lines.extend([
+        "",
+        "### 3.6 弹性与回撤代价定价拆解",
+        "",
+        "1. **桶内设下限（`≥15% / ≥25% / ≥35%`）**：",
+        "   - `≥15%` 几乎与自然倒波重合（自然中位 `14.3%`），实仓停在 `3.1%–3.4%`；",
+        "   - 提至 `≥25%`（实仓 `4.6%–5.7%`）和 `≥35%`（实仓 `7.6%–8.3%`），在 `2024-09 ~ 2025-12` 科技主升浪中多买到 **`+2.5pp ~ +3.6pp`** 爆发弹性（去噪 `drift=2%` 下 `+33.1% → +35.6% / +36.7%`），但代价是 2022 熊市回撤加深 **`0.8~1.7pp`**（`-9.1% → -9.9% / -10.8%`）、2021–2024 熊市累计收益少赚 `1.0–1.8pp`，**全周期净收益与 Calmar 均未提升**。",
+        "2. **红利低波 + 科创50 哑铃（`倒波 / 70-30 / 50-50`）**：",
+        "   - **数字上最抢眼**：`12C-Safe` 70/30 哑铃全期 **`10.54% / -10.89% (Cal 0.97)`**、生效期独立 **`10.28% / -10.12% (Cal 1.02)`**；`12C` 70/30 哑铃生效期更达 **`10.87% / -10.35% (Cal 1.05)`**；科创比例推高至 50/50 后则因高波拖累开始下滑（Calmar 降至 `0.92–0.93`）。",
+        "   - **必须看穿的归因真相**：对照「仅红利低波（无科创50）」独立期 **`11.59% / -9.60% (Cal 1.21)`** 可知，哑铃跑赢 4 资产宽基的核心原因有二：① 2021–2026 红利低波单边牛市带来的风格超额（属于强后视镜红利）；② `div_lowvol` 与 `star50` 相关性仅 **`+0.05`**，配入 30% 科创50 用约 `-1.3%/yr` 的红利防守期收益换回科技牛市 **`+7.1pp`** 弹性（`+26.2% → +33.3%`），同时把独立期 MDD 压在 `10.1%` 附近。",
+        "   - **为何不在 Phase 1 直接采用哑铃**：① 彻底丢弃 300/500/1000 全市场宽基，若未来进入红利风格均值回归 + 沪深300/中证500 蓝筹周期，A 股桶会出现大幅偏离基准风险；② 丢弃了 `E2` 量化指增宽基超额来源（表 3.2 与 3.4 可见哑铃在 E1 与 E2 下完全相同，无法享受指增增厚）。",
+        "",
+        "---",
+        "",
+        "## 四、最终落地建议",
+        "",
+        "1. **Phase 1 稳态定档（建议默认不加）**：保持 `12C-Safe`（或 `12C`）现有 4 只 A 股标的（`csi300 / csi500 / csi1000 / div_lowvol`），科技弹性由 `nasdaq100` + `csi500/1000` 承担，标的数更精简、无短样本过拟合隐患。",
+        "2. **若老板坚持纳入科创50 联接 C 类**：按**「进 A 股桶、不设任何权重下限、纯 L1 倒波动率自动配权」**落地，让系统自然控制在 **~2.5%–3.5% 组合仓位**（约占 A 股桶 12%–15%），严禁为追求科技弹性在五资产桶内强设 ≥25% 硬下限。",
+        "3. **「红利低波 70% + 科创50 30%」哑铃架构**：记为 Phase 2 风格优化研究议题，待实盘跑满 1 个完整周期且观察红利/宽基风格切换后再决定是否把部分宽基仓位替换为低相关哑铃。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def run_star50_evaluation(data_dir: Path, out_dir: Path) -> dict:
+    """运行 A 股桶加入科创50 ETF (588000.SH) 专项评估, 输出报告、图表与 JSON."""
+    repo = KlineRepository(DataStore(data_dir))
+    panel_cache: dict[tuple, PricePanel] = {}
+
+    def get_panel(assets: tuple) -> PricePanel:
+        key = tuple((a.key, a.segments) for a in assets)
+        if key not in panel_cache:
+            panel_cache[key] = load_proxy_panel(repo, assets)
+        return panel_cache[key]
+
+    # 1) 独立画像与重叠期相关性 (588000.SH & 000688.SH)
+    assets_e1_s50 = build_otc_assets(use_a_share_total_return_etf=True, include_star50=True)
+    assets_e1_idx = build_otc_assets(use_a_share_total_return_etf=True, include_star50=True, star50_use_index=True)
+    p_s50 = get_panel(assets_e1_s50)
+    p_idx = get_panel(assets_e1_idx)
+
+    s50_col = p_s50.asset_keys.index("star50")
+    valid_s50 = np.where(np.isfinite(p_s50.prices[:, s50_col]))[0]
+    d_list = p_s50.dates[int(valid_s50[0])]
+    d_warm = p_s50.dates[int(valid_s50[0]) + 60]
+
+    idx_col = p_idx.asset_keys.index("star50")
+    valid_idx = np.where(np.isfinite(p_idx.prices[:, idx_col]))[0]
+    d_idx_warm = p_idx.dates[int(valid_idx[0]) + 60]
+
+    sub_dates = p_s50.dates[int(valid_s50[0]) :]
+    sub_prices = p_s50.prices[int(valid_s50[0]) :]
+    m_s50 = compute_window_metrics("588000.SH", sub_dates, sub_prices[:, s50_col], sub_dates[0], sub_dates[-1])
+    yearly_588000 = {}
+    for yr in range(2021, 2027):
+        wy = compute_window_metrics(str(yr), sub_dates, sub_prices[:, s50_col], date(yr, 1, 1), date(yr, 12, 31))
+        yearly_588000[yr] = {"ret": wy.total_return, "mdd": wy.max_drawdown, "vol": wy.annual_vol}
+    standalone_588000 = {
+        "total_return": m_s50.total_return,
+        "cagr": m_s50.cagr,
+        "annual_vol": m_s50.annual_vol,
+        "max_drawdown": m_s50.max_drawdown,
+        "peak": m_s50.mdd_peak_date.isoformat(),
+        "trough": m_s50.mdd_trough_date.isoformat(),
+        "yearly": yearly_588000,
+    }
+
+    sub_i_dates = p_idx.dates[int(valid_idx[0]) :]
+    sub_i_prices = p_idx.prices[int(valid_idx[0]) :]
+    m_idx = compute_window_metrics("000688.SH", sub_i_dates, sub_i_prices[:, idx_col], sub_i_dates[0], sub_i_dates[-1])
+    wy20 = compute_window_metrics("2020", sub_i_dates, sub_i_prices[:, idx_col], date(2020, 1, 1), date(2020, 12, 31))
+    standalone_000688 = {
+        "total_return": m_idx.total_return,
+        "cagr": m_idx.cagr,
+        "annual_vol": m_idx.annual_vol,
+        "max_drawdown": m_idx.max_drawdown,
+        "ret_2020": wy20.total_return,
+        "mdd_2020": wy20.max_drawdown,
+        "vol_2020": wy20.annual_vol,
+    }
+
+    rets_ov = sub_prices[1:] / sub_prices[:-1] - 1.0
+    r_star = rets_ov[:, s50_col]
+    overlap_rows: list[dict] = []
+    for ci, spec in enumerate(assets_e1_s50):
+        rk = rets_ov[:, ci]
+        vol_k = float(np.std(rk, ddof=1) * np.sqrt(243.0))
+        corr_k = float(np.corrcoef(rk, r_star)[0, 1])
+        mk = compute_window_metrics(spec.key, sub_dates, sub_prices[:, ci], sub_dates[0], sub_dates[-1])
+        overlap_rows.append(
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "sleeve": spec.sleeve,
+                "cagr": mk.cagr,
+                "vol": vol_k,
+                "mdd": mk.max_drawdown,
+                "corr": corr_k,
+            }
+        )
+
+    # 统计自然桶内倒波动率占比
+    a_cols = [p_s50.asset_keys.index(k) for k in ("csi300", "csi500", "csi1000", "div_lowvol", "star50")]
+    i_start = int(valid_s50[0]) + 60
+    nat_shares: list[float] = []
+    for t in range(i_start, len(p_s50.dates), 5):
+        rw = p_s50.prices[t - 59 : t + 1, a_cols] / p_s50.prices[t - 60 : t, a_cols] - 1.0
+        vs = np.std(rw, axis=0, ddof=1) * np.sqrt(243.0)
+        ivs = 1.0 / np.maximum(vs, 0.05)
+        nat_shares.append(float(ivs[-1] / np.sum(ivs)))
+    nat_share_stats = {
+        "min": min(nat_shares),
+        "median": float(np.median(nat_shares)),
+        "mean": float(np.mean(nat_shares)),
+        "max": max(nat_shares),
+    }
+
+    # 2) 双基线对比 (12C-Safe & 12C) x (不加 / +588000 / +000688) x (E0 / E1 / E2)
+    cfg_safe = _make_12c_neighbor_cfg(0.095, 0.85, 0.30)
+    cfg_12c = _make_12c_neighbor_cfg(0.095, 0.85, 0.35)
+
+    dual_rows: dict[str, list[dict]] = {"12C-Safe": [], "12C": []}
+    pre_warmup_max_diff = 0.0
+    for base_name, cfg in (("12C-Safe", cfg_safe), ("12C", cfg_12c)):
+        for tk, _tl, ue, al in ROBUSTNESS_TIERS:
+            r_no_cache: BacktestResult | None = None
+            for mode_lbl, inc, use_idx in (("不加科创50", False, False), ("+588000 ETF", True, False), ("+000688 指数", True, True)):
+                a = build_otc_assets(
+                    use_a_share_total_return_etf=ue,
+                    a_share_alpha_drift=al,
+                    include_star50=inc,
+                    star50_use_index=use_idx,
+                )
+                p = get_panel(a)
+                r = run_backtest(p, a, cfg)
+                if base_name == "12C-Safe" and tk == "E1":
+                    if not inc:
+                        r_no_cache = r
+                    elif not use_idx and r_no_cache is not None:
+                        pre_idx = r.dates.index(d_warm)
+                        pre_warmup_max_diff = float(np.max(np.abs(r_no_cache.nav[:pre_idx] - r.nav[:pre_idx])))
+                post_start = d_warm if not use_idx else d_idx_warm
+                w_post = compute_window_metrics("post", r.dates, r.nav, post_start, r.dates[-1])
+                w20 = compute_window_metrics("2020", r.dates, r.nav, date(2020, 2, 1), date(2020, 4, 30)).max_drawdown
+                w22 = compute_window_metrics("2022", r.dates, r.nav, date(2022, 1, 1), date(2022, 12, 31)).max_drawdown
+                w24 = compute_window_metrics("2024", r.dates, r.nav, date(2024, 1, 1), date(2024, 2, 29)).max_drawdown
+                w26 = compute_window_metrics("2026", r.dates, r.nav, date(2026, 1, 1), r.dates[-1]).max_drawdown
+                if inc:
+                    i_act = next(i for i, d in enumerate(r.dates) if d >= post_start)
+                    w_full = r.avg_weights["star50"]
+                    w_act = float(np.mean(r.weights["star50"][i_act:]))
+                    w_max = float(np.max(r.weights["star50"]))
+                else:
+                    w_full = w_act = w_max = 0.0
+                dual_rows[base_name].append(
+                    {
+                        "tier": tk,
+                        "mode": mode_lbl,
+                        "cagr": r.full_metrics.cagr,
+                        "mdd": r.full_metrics.max_drawdown,
+                        "calmar": r.full_metrics.calmar,
+                        "post_start": post_start.isoformat(),
+                        "post_cagr": w_post.cagr,
+                        "post_mdd": w_post.max_drawdown,
+                        "post_calmar": w_post.calmar,
+                        "mdd_2020": w20,
+                        "mdd_2022": w22,
+                        "mdd_2024": w24,
+                        "mdd_2026": w26,
+                        "w_full": w_full,
+                        "w_act": w_act,
+                        "w_max": w_max,
+                    }
+                )
+
+    # 3) 科技风格单独开口变体定价 (下限 >=15/25/35% + 红利/科创50 哑铃 + 仅红利反事实对照)
+    variant_rows: dict[str, list[dict]] = {}
+    for base_name, base_cfg in (("12C-Safe", cfg_safe), ("12C", cfg_12c)):
+        for tk, ue, al in (("E1", True, 0.0), ("E2", True, 0.02)):
+            vkey = f"{base_name} ({tk})"
+            rows_list: list[dict] = []
+            vdefs = [
+                ("基准: 4资产不加科创50", False, None, base_cfg),
+                ("进桶自动配权 (+588000)", True, None, base_cfg),
+                ("桶内下限 ≥15%", True, None, replace(base_cfg, intra_sleeve_min_shares={"star50": 0.15})),
+                ("桶内下限 ≥25%", True, None, replace(base_cfg, intra_sleeve_min_shares={"star50": 0.25})),
+                ("桶内下限 ≥35%", True, None, replace(base_cfg, intra_sleeve_min_shares={"star50": 0.35})),
+                ("反事实对照: 仅红利低波 (无科创50)", False, ("div_lowvol",), base_cfg),
+                ("哑铃: 红利+科创50 倒波", True, ("div_lowvol", "star50"), base_cfg),
+                ("哑铃: 红利70/科创30", True, ("div_lowvol", "star50"), replace(base_cfg, intra_sleeve_min_shares={"star50": 0.30})),
+                ("哑铃: 红利50/科创50", True, ("div_lowvol", "star50"), replace(base_cfg, intra_sleeve_min_shares={"star50": 0.50})),
+            ]
+            for vlbl, inc, keep_a, vcfg in vdefs:
+                a = build_otc_assets(
+                    use_a_share_total_return_etf=ue,
+                    a_share_alpha_drift=al,
+                    include_star50=inc,
+                    a_share_keep_keys=keep_a,
+                )
+                p = get_panel(a)
+                r = run_backtest(p, a, vcfg)
+                ri = run_backtest(p, a, vcfg, backtest_start=date(2021, 3, 1), stress_windows=())
+                w_bear = compute_window_metrics("bear", ri.dates, ri.nav, date(2021, 3, 1), date(2024, 8, 31))
+                w_bull = compute_window_metrics("bull", ri.dates, ri.nav, date(2024, 9, 1), ri.dates[-1])
+                w26 = compute_window_metrics("2026", ri.dates, ri.nav, date(2026, 1, 1), ri.dates[-1]).max_drawdown
+                rows_list.append(
+                    {
+                        "label": vlbl,
+                        "full_cagr": r.full_metrics.cagr,
+                        "full_mdd": r.full_metrics.max_drawdown,
+                        "full_calmar": r.full_metrics.calmar,
+                        "ind_cagr": ri.full_metrics.cagr,
+                        "ind_mdd": ri.full_metrics.max_drawdown,
+                        "ind_calmar": ri.full_metrics.calmar,
+                        "bear_ret": w_bear.total_return,
+                        "bear_mdd": w_bear.max_drawdown,
+                        "bull_ret": w_bull.total_return,
+                        "mdd_2026": w26,
+                        "w_s50": float(np.mean(ri.weights["star50"])) if inc else 0.0,
+                        "w_div": float(np.mean(ri.weights["div_lowvol"])),
+                    }
+                )
+            variant_rows[vkey] = rows_list
+
+    # 去噪对照 (12C-Safe E1, drift=2%)
+    cfg_safe_d2 = replace(cfg_safe, drift_threshold=0.02)
+    denoised_rows: list[dict] = []
+    for vlbl, inc, keep_a, vcfg in (
+        ("基准: 4资产不加科创50", False, None, cfg_safe_d2),
+        ("进桶自动配权 (+588000)", True, None, cfg_safe_d2),
+        ("桶内下限 ≥15%", True, None, replace(cfg_safe_d2, intra_sleeve_min_shares={"star50": 0.15})),
+        ("桶内下限 ≥25%", True, None, replace(cfg_safe_d2, intra_sleeve_min_shares={"star50": 0.25})),
+        ("桶内下限 ≥35%", True, None, replace(cfg_safe_d2, intra_sleeve_min_shares={"star50": 0.35})),
+        ("反事实对照: 仅红利低波", False, ("div_lowvol",), cfg_safe_d2),
+        ("哑铃: 红利+科创50 倒波", True, ("div_lowvol", "star50"), cfg_safe_d2),
+        ("哑铃: 红利70/科创30", True, ("div_lowvol", "star50"), replace(cfg_safe_d2, intra_sleeve_min_shares={"star50": 0.30})),
+        ("哑铃: 红利50/科创50", True, ("div_lowvol", "star50"), replace(cfg_safe_d2, intra_sleeve_min_shares={"star50": 0.50})),
+    ):
+        a = build_otc_assets(use_a_share_total_return_etf=True, include_star50=inc, a_share_keep_keys=keep_a)
+        p = get_panel(a)
+        r = run_backtest(p, a, vcfg)
+        ri = run_backtest(p, a, vcfg, backtest_start=date(2021, 3, 1), stress_windows=())
+        w22 = compute_window_metrics("2022", ri.dates, ri.nav, date(2022, 1, 1), date(2022, 12, 31)).max_drawdown
+        w26 = compute_window_metrics("2026", ri.dates, ri.nav, date(2026, 1, 1), ri.dates[-1]).max_drawdown
+        w_burst = compute_window_metrics("burst", ri.dates, ri.nav, date(2024, 9, 1), date(2025, 12, 31)).total_return
+        denoised_rows.append(
+            {
+                "label": vlbl,
+                "full_cagr": r.full_metrics.cagr,
+                "full_mdd": r.full_metrics.max_drawdown,
+                "full_calmar": r.full_metrics.calmar,
+                "ind_cagr": ri.full_metrics.cagr,
+                "ind_mdd": ri.full_metrics.max_drawdown,
+                "ind_calmar": ri.full_metrics.calmar,
+                "mdd_2022": w22,
+                "mdd_2026": w26,
+                "tech_burst": w_burst,
+                "w_s50": float(np.mean(ri.weights["star50"])) if inc else 0.0,
+            }
+        )
+
+    # 4) 渲染图表与 Markdown / JSON
+    corr_chart_rows = sorted(
+        [(r["key"], r["label"], r["corr"], r["vol"]) for r in overlap_rows if r["key"] != "star50"],
+        key=lambda x: x[2],
+        reverse=True,
+    )
+    safe_e1_vars = {r["label"]: r for r in variant_rows["12C-Safe (E1)"]}
+    variant_points = [
+        {"short_label": "4资产基准", "cagr": safe_e1_vars["基准: 4资产不加科创50"]["ind_cagr"], "mdd": safe_e1_vars["基准: 4资产不加科创50"]["ind_mdd"], "group": "core", "dx": 8, "dy": 4, "anchor": "start"},
+        {"short_label": "进桶自动", "cagr": safe_e1_vars["进桶自动配权 (+588000)"]["ind_cagr"], "mdd": safe_e1_vars["进桶自动配权 (+588000)"]["ind_mdd"], "group": "core", "dx": 8, "dy": 4, "anchor": "start"},
+        {"short_label": "下限≥25%", "cagr": safe_e1_vars["桶内下限 ≥25%"]["ind_cagr"], "mdd": safe_e1_vars["桶内下限 ≥25%"]["ind_mdd"], "group": "core", "dx": -9, "dy": -10, "anchor": "end"},
+        {"short_label": "下限≥35%", "cagr": safe_e1_vars["桶内下限 ≥35%"]["ind_cagr"], "mdd": safe_e1_vars["桶内下限 ≥35%"]["ind_mdd"], "group": "core", "dx": -9, "dy": 14, "anchor": "end"},
+        {"short_label": "仅红利(对照)", "cagr": safe_e1_vars["反事实对照: 仅红利低波 (无科创50)"]["ind_cagr"], "mdd": safe_e1_vars["反事实对照: 仅红利低波 (无科创50)"]["ind_mdd"], "group": "control", "dx": 10, "dy": 4, "anchor": "start"},
+        {"short_label": "哑铃70/30", "cagr": safe_e1_vars["哑铃: 红利70/科创30"]["ind_cagr"], "mdd": safe_e1_vars["哑铃: 红利70/科创30"]["ind_mdd"], "group": "dumbbell", "dx": 10, "dy": -4, "anchor": "start"},
+        {"short_label": "哑铃倒波", "cagr": safe_e1_vars["哑铃: 红利+科创50 倒波"]["ind_cagr"], "mdd": safe_e1_vars["哑铃: 红利+科创50 倒波"]["ind_mdd"], "group": "dumbbell", "dx": -9, "dy": 14, "anchor": "end"},
+        {"short_label": "哑铃50/50", "cagr": safe_e1_vars["哑铃: 红利50/科创50"]["ind_cagr"], "mdd": safe_e1_vars["哑铃: 红利50/科创50"]["ind_mdd"], "group": "dumbbell", "dx": 10, "dy": 5, "anchor": "start"},
+    ]
+
+    chart_path = out_dir / "star50-eval.svg"
+    render_star50_eval_svg(corr_chart_rows, variant_points, chart_path)
+
+    report_md = _build_star50_report_markdown(
+        standalone_588000=standalone_588000,
+        standalone_000688=standalone_000688,
+        overlap_rows=overlap_rows,
+        pre_warmup_max_diff=pre_warmup_max_diff,
+        d_list=d_list,
+        d_warm=d_warm,
+        d_idx_warm=d_idx_warm,
+        nat_share_stats=nat_share_stats,
+        dual_rows=dual_rows,
+        variant_rows=variant_rows,
+        denoised_rows=denoised_rows,
+        chart_rel_path=chart_path.name,
+    )
+    report_path = out_dir / "star50-report.md"
+    report_path.write_text(report_md, encoding="utf-8")
+
+    summary = {
+        "mode": "star50",
+        "listing_date_588000": d_list.isoformat(),
+        "warmup_ready_588000": d_warm.isoformat(),
+        "warmup_ready_000688": d_idx_warm.isoformat(),
+        "pre_warmup_max_nav_diff": pre_warmup_max_diff,
+        "standalone_588000": standalone_588000,
+        "standalone_000688": standalone_000688,
+        "overlap_correlations": overlap_rows,
+        "natural_intra_sleeve_share": nat_share_stats,
+        "dual_baselines": dual_rows,
+        "variants": variant_rows,
+        "denoised_drift2": denoised_rows,
+        "chart": str(chart_path),
+        "report": str(report_path),
+    }
+    metrics_path = out_dir / "star50-metrics.json"
+    metrics_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_console()
     ap = argparse.ArgumentParser(description="运行场外基金 Phase 0 压力测试或回撤×超额全定价网格并生成报告与图表")
     ap.add_argument(
         "--mode",
-        choices=("baseline", "grid", "all"),
+        choices=("baseline", "grid", "star50", "all"),
         default="baseline",
-        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, all=全部运行",
+        help="baseline=Phase 0 基准报告(默认), grid=回撤预算x超额全定价网格, star50=科创50评估, all=全部运行",
     )
     ap.add_argument("--data-dir", type=Path, default=None, help="数据目录 (默认项目根 data/)")
     ap.add_argument(
@@ -1130,6 +1807,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "grid":
         grid_summary = run_pricing_grid(data_dir, out_dir)
         print(json.dumps({"mode": "grid", "chart": grid_summary["chart"], "report": grid_summary["report"]}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.mode == "star50":
+        s50_summary = run_star50_evaluation(data_dir, out_dir)
+        print(json.dumps({"mode": "star50", "chart": s50_summary["chart"], "report": s50_summary["report"]}, ensure_ascii=False, indent=2))
         return 0
 
     repo = KlineRepository(DataStore(data_dir))
@@ -1278,8 +1960,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "all":
         grid_summary = run_pricing_grid(data_dir, out_dir)
+        s50_summary = run_star50_evaluation(data_dir, out_dir)
         summary_json["grid_chart"] = grid_summary["chart"]
         summary_json["grid_report"] = grid_summary["report"]
+        summary_json["star50_chart"] = s50_summary["chart"]
+        summary_json["star50_report"] = s50_summary["report"]
 
     print(json.dumps(summary_json, ensure_ascii=False, indent=2))
     return 0

@@ -439,3 +439,93 @@ def test_alpha_drift_accrues_on_held_shares_without_contaminating_signals():
     assert built["csi300"].annual_alpha_drift == 0.02
     assert built["div_lowvol"].annual_alpha_drift == 0.0
     assert built["gold"].annual_alpha_drift == 0.0
+
+
+
+def test_unlisted_mid_period_asset_pre_listing_equivalence_and_floor():
+    """中途上市资产在满 60 日预热前不得影响既有组合 (逐位一致), 满期后自动纳桶并支持桶内下限."""
+    base_assets = _mini_assets()
+    star_spec = AssetSpec(
+        key="star50",
+        label="科创50",
+        sleeve="a_share",
+        category="risk",
+        segments=(ProxySegment("588000.SH", "etf"),),
+        settle_delay=1,
+        min_hold_calendar_days=7,
+        annual_service_fee=0.0030,
+    )
+    ext_assets = (base_assets[0], star_spec, *base_assets[1:])
+
+    n = 420
+    base_panel = _synthetic_panel(n=n, seed=31)
+    rng = np.random.default_rng(99)
+    list_idx = 220  # 回测起点为 140, 中途在 220 才上市, 220+60=280 满 60 日预热
+    star_col = np.full(n, np.nan, dtype=np.float64)
+    star_tradable = np.zeros(n, dtype=bool)
+    # 构造明显高波动 (日波 3.5% ≈ 年化 55%), 使其自然倒波权重远低于 25%
+    star_rets = 0.0005 + 0.035 * rng.standard_normal(n - list_idx - 1)
+    star_col[list_idx] = 1.0
+    star_col[list_idx + 1 :] = np.cumprod(1.0 + star_rets)
+    star_tradable[list_idx:] = True
+
+    ext_prices = np.column_stack([base_panel.prices[:, 0], star_col, base_panel.prices[:, 1:]])
+    ext_tradable = np.column_stack([base_panel.tradable[:, 0], star_tradable, base_panel.tradable[:, 1:]])
+    ext_panel = PricePanel(
+        dates=list(base_panel.dates),
+        asset_keys=[a.key for a in ext_assets],
+        prices=ext_prices,
+        tradable=ext_tradable,
+    )
+
+    cfg = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=0.095,
+        total_risk_cap=0.85,
+        sleeve_caps={"a_share": 0.275, "qdii": 0.30, "gold": 0.275},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.10,
+    )
+    bt_start = base_panel.dates[140]
+    r_base = run_backtest(base_panel, base_assets, cfg, backtest_start=bt_start, stress_windows=())
+    r_ext = run_backtest(ext_panel, ext_assets, cfg, backtest_start=bt_start, stress_windows=())
+
+    # 满 60 日预热日 (list_idx + 60 = 280) 之前净值与权重要求逐位一致, star50 权重恒为 0
+    warm_step = (list_idx + 60) - 140
+    np.testing.assert_allclose(r_base.nav[:warm_step], r_ext.nav[:warm_step], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(r_ext.weights["star50"][:warm_step], 0.0, rtol=0, atol=1e-12)
+    # 满 60 日预热后成功纳桶并产生真实持仓
+    assert float(np.mean(r_ext.weights["star50"][warm_step + 10 :])) > 0.01
+    assert np.all(np.isfinite(r_ext.nav))
+
+    # 验证桶内最低占比下限 (intra_sleeve_min_shares={"star50": 0.40}): 上市后 star50 在 A 股桶占比 >= 40%
+    cfg_floor = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=0.095,
+        total_risk_cap=0.85,
+        sleeve_caps={"a_share": 0.275, "qdii": 0.30, "gold": 0.275},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.10,
+        intra_sleeve_min_shares={"star50": 0.40},
+    )
+    ret_win = np.zeros((60, len(ext_assets)), dtype=np.float64)
+    p_win = ext_prices[list_idx + 1 : list_idx + 62]
+    ret_win = p_win[1:] / p_win[:-1] - 1.0
+    w_nat, _ = compute_layer1_target_weights(ret_win, ext_assets, cfg)
+    w_flr, _ = compute_layer1_target_weights(ret_win, ext_assets, cfg_floor)
+    nat_share = w_nat["star50"] / (w_nat["dom_eq"] + w_nat["star50"])
+    flr_share = w_flr["star50"] / (w_flr["dom_eq"] + w_flr["star50"])
+    assert nat_share < 0.35  # 高波资产自然倒波占比显著偏低
+    assert flr_share == pytest.approx(0.40, abs=1e-9)
+
+    # 验证 build_otc_assets 支持 include_star50 与红利+科创50 哑铃白名单, 且不向被动 star50 叠加指增超额
+    built_s50 = {a.key: a for a in build_otc_assets(use_a_share_total_return_etf=True, a_share_alpha_drift=0.02, include_star50=True)}
+    assert "star50" in built_s50
+    assert built_s50["star50"].segments[0].symbol == "588000.SH"
+    assert built_s50["star50"].annual_alpha_drift == 0.0
+
+    built_dumb = [a.key for a in build_otc_assets(include_star50=True, a_share_keep_keys=("div_lowvol", "star50")) if a.sleeve == "a_share"]
+    assert built_dumb == ["div_lowvol", "star50"]
+
