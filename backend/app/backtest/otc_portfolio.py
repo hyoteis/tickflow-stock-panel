@@ -372,8 +372,9 @@ def build_otc_assets(
     include_star50: bool = False,
     star50_use_index: bool = False,
     a_share_keep_keys: tuple[str, ...] | None = None,
+    include_qdii: bool = True,
 ) -> tuple[AssetSpec, ...]:
-    """按 A 股全收益代理、指增超额假设与科创50构建逻辑资产清单 (不修改 DEFAULT_ASSETS).
+    """按 A 股全收益代理、指增超额假设、科创50与 QDII 开关构建逻辑资产清单 (不修改 DEFAULT_ASSETS).
 
     - use_a_share_total_return_etf=True: 将沪深300/中证500/中证1000 价格指数替换为
       实盘前复权 ETF (510300 / 510500 / 000852->512100), 真实计入股息再投资;
@@ -383,6 +384,7 @@ def build_otc_assets(
     - include_star50=True: 在 A 股桶内加入科创50 (`588000.SH` 上市前不拼接, 或
       `star50_use_index=True` 时使用 `000688.SH` 指数作对照)。
     - a_share_keep_keys: 可选白名单, 仅保留指定的 A 股桶内标的 (如 `("div_lowvol", "star50")` 哑铃变体)。
+    - include_qdii=False: 从资产池完整移除跨境 QDII 桶 (`nasdaq100` / `sp500`)。
     """
     from dataclasses import replace
 
@@ -414,6 +416,8 @@ def build_otc_assets(
     out: list[AssetSpec] = []
     inserted_star50 = False
     for spec in DEFAULT_ASSETS:
+        if not include_qdii and spec.sleeve == "qdii":
+            continue
         if spec.sleeve == "a_share" and keep_a_set is not None and spec.key not in keep_a_set:
             continue
         updated = spec
@@ -1817,3 +1821,196 @@ def apply_correlation_breakdown_stress(
     )
 
 
+@dataclass(frozen=True)
+class Layer1BindingEpisode:
+    """连续触发 L1 目标波动率缩放的周评区间记录."""
+
+    start_date: date
+    end_date: date
+    review_count: int
+    peak_ex_ante_vol: float
+    min_alpha: float
+
+
+@dataclass(frozen=True)
+class Layer1BindingStats:
+    """第一层 (L1) 桶上限、总风险上限与目标波动率绑定诊断统计."""
+
+    review_count: int
+    effective_sleeve_cap_sum: float
+    vol_target_bind_count: int
+    vol_target_bind_rate: float
+    sleeve_cap_bind_rates: dict[str, float]
+    all_sleeves_capped_rate: float
+    total_risk_cap_bind_rate: float
+    ex_ante_vol_min: float
+    ex_ante_vol_p10: float
+    ex_ante_vol_median: float
+    ex_ante_vol_mean: float
+    ex_ante_vol_p90: float
+    ex_ante_vol_p95: float
+    ex_ante_vol_max: float
+    pre_scale_risk_mean: float
+    post_scale_risk_mean: float
+    mean_vol_scale_alpha: float
+    mean_binding_alpha: float | None
+    vol_bind_episodes: tuple[Layer1BindingEpisode, ...]
+
+
+def analyze_layer1_binding(
+    panel: PricePanel,
+    assets: tuple[AssetSpec, ...],
+    cfg: StrategyConfig,
+    *,
+    backtest_start: date = date(2017, 1, 1),
+    backtest_end: date | None = None,
+) -> Layer1BindingStats:
+    """按与 run_backtest 严格一致的因果例行评估日, 量化 L1 桶上限与目标波动率谁先绑定."""
+    from dataclasses import replace
+
+    dates = panel.dates
+    prices = panel.prices
+    n_total = len(dates)
+
+    start_idx = next((i for i, d in enumerate(dates) if d >= backtest_start), None)
+    if start_idx is None:
+        raise ValueError(f"价格面板中找不到 >= {backtest_start} 的交易日")
+    min_warmup = max(cfg.vol_window + 1, cfg.ma_slow)
+    if start_idx < min_warmup:
+        raise ValueError(f"预热交易日不足: start_idx={start_idx} < 所需 {min_warmup}")
+    end_idx = (
+        max(i for i, d in enumerate(dates) if d <= backtest_end)
+        if backtest_end is not None
+        else n_total - 1
+    )
+
+    daily_rets_all = np.zeros_like(prices)
+    valid_pair = np.isfinite(prices[1:]) & np.isfinite(prices[:-1]) & (prices[:-1] > 0.0)
+    daily_rets_all[1:] = np.where(
+        valid_pair,
+        np.divide(prices[1:], prices[:-1], out=np.ones_like(prices[1:]), where=valid_pair) - 1.0,
+        0.0,
+    )
+
+    risk_sleeves = sorted({a.sleeve for a in assets if a.category == "risk"})
+    sleeve_bind_counts = {s: 0 for s in risk_sleeves}
+    all_sleeves_capped = 0
+    total_risk_cap_binds = 0
+    vol_bind_count = 0
+    review_count = 0
+
+    ex_vols: list[float] = []
+    pre_risks: list[float] = []
+    post_risks: list[float] = []
+    alphas: list[float] = []
+    binding_alphas: list[float] = []
+
+    episodes: list[Layer1BindingEpisode] = []
+    ep_start: date | None = None
+    ep_end: date | None = None
+    ep_cnt = 0
+    ep_peak_vol = 0.0
+    ep_min_alpha = 1.0
+
+    # 与 run_backtest 保持一致: 最后一天 t == end_idx 不发盘后新单
+    for step, t in enumerate(range(start_idx, end_idx)):
+        if not ((step == 0) or (step % cfg.rebalance_every_n_days == 0)):
+            continue
+        review_count += 1
+        eff_cfg = resolve_ramped_config(cfg, step)
+        win_prices = prices[t - cfg.vol_window : t + 1]
+        active_mask = np.all(np.isfinite(win_prices) & (win_prices > 0.0), axis=0)
+        ret_win = daily_rets_all[t - cfg.vol_window + 1 : t + 1]
+
+        w_pre, ex_vol = compute_layer1_target_weights(
+            ret_win, assets, replace(eff_cfg, enable_vol_target=False), active_mask=active_mask
+        )
+        w_post, _ = compute_layer1_target_weights(ret_win, assets, eff_cfg, active_mask=active_mask)
+
+        ex_vols.append(ex_vol)
+        r_pre = sum(w_pre[a.key] for a in assets if a.category == "risk")
+        r_post = sum(w_post[a.key] for a in assets if a.category == "risk")
+        pre_risks.append(r_pre)
+        post_risks.append(r_post)
+
+        all_hit = True
+        for s in risk_sleeves:
+            s_cap = eff_cfg.sleeve_caps.get(s, eff_cfg.max_single_asset_weight)
+            s_w = sum(w_pre[a.key] for a in assets if a.sleeve == s)
+            if s_w >= s_cap - 1e-6:
+                sleeve_bind_counts[s] += 1
+            else:
+                all_hit = False
+        if risk_sleeves and all_hit:
+            all_sleeves_capped += 1
+        if r_pre >= eff_cfg.total_risk_cap - 1e-6:
+            total_risk_cap_binds += 1
+
+        alpha = (r_post / r_pre) if r_pre > 1e-12 else 1.0
+        alphas.append(alpha)
+        is_vol_bound = eff_cfg.enable_vol_target and ex_vol > eff_cfg.target_vol + 1e-9
+        if is_vol_bound:
+            vol_bind_count += 1
+            binding_alphas.append(alpha)
+            if ep_start is None:
+                ep_start = dates[t]
+                ep_end = dates[t]
+                ep_cnt = 1
+                ep_peak_vol = ex_vol
+                ep_min_alpha = alpha
+            else:
+                ep_end = dates[t]
+                ep_cnt += 1
+                ep_peak_vol = max(ep_peak_vol, ex_vol)
+                ep_min_alpha = min(ep_min_alpha, alpha)
+        elif ep_start is not None and ep_end is not None:
+            episodes.append(
+                Layer1BindingEpisode(
+                    start_date=ep_start,
+                    end_date=ep_end,
+                    review_count=ep_cnt,
+                    peak_ex_ante_vol=ep_peak_vol,
+                    min_alpha=ep_min_alpha,
+                )
+            )
+            ep_start = None
+            ep_end = None
+
+    if ep_start is not None and ep_end is not None:
+        episodes.append(
+            Layer1BindingEpisode(
+                start_date=ep_start,
+                end_date=ep_end,
+                review_count=ep_cnt,
+                peak_ex_ante_vol=ep_peak_vol,
+                min_alpha=ep_min_alpha,
+            )
+        )
+
+    if review_count == 0:
+        raise ValueError("有效周评日数量为 0, 无法进行 L1 绑定分析")
+
+    ev = np.array(ex_vols, dtype=np.float64)
+    eff_cap_sum = sum(cfg.sleeve_caps.get(s, cfg.max_single_asset_weight) for s in risk_sleeves)
+
+    return Layer1BindingStats(
+        review_count=review_count,
+        effective_sleeve_cap_sum=eff_cap_sum,
+        vol_target_bind_count=vol_bind_count,
+        vol_target_bind_rate=vol_bind_count / review_count,
+        sleeve_cap_bind_rates={s: cnt / review_count for s, cnt in sleeve_bind_counts.items()},
+        all_sleeves_capped_rate=all_sleeves_capped / review_count,
+        total_risk_cap_bind_rate=total_risk_cap_binds / review_count,
+        ex_ante_vol_min=float(np.min(ev)),
+        ex_ante_vol_p10=float(np.percentile(ev, 10)),
+        ex_ante_vol_median=float(np.median(ev)),
+        ex_ante_vol_mean=float(np.mean(ev)),
+        ex_ante_vol_p90=float(np.percentile(ev, 90)),
+        ex_ante_vol_p95=float(np.percentile(ev, 95)),
+        ex_ante_vol_max=float(np.max(ev)),
+        pre_scale_risk_mean=float(np.mean(pre_risks)),
+        post_scale_risk_mean=float(np.mean(post_risks)),
+        mean_vol_scale_alpha=float(np.mean(alphas)),
+        mean_binding_alpha=float(np.mean(binding_alphas)) if binding_alphas else None,
+        vol_bind_episodes=tuple(episodes),
+    )

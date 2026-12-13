@@ -24,6 +24,7 @@ from app.backtest.otc_portfolio import (
     ProxySegment,
     StrategyConfig,
     _sell_fifo,
+    analyze_layer1_binding,
     apply_correlation_breakdown_stress,
     apply_downside_amplification_stress,
     build_otc_assets,
@@ -661,3 +662,71 @@ def test_unlisted_mid_period_asset_pre_listing_equivalence_and_floor():
     built_dumb = [a.key for a in build_otc_assets(include_star50=True, a_share_keep_keys=("div_lowvol", "star50")) if a.sleeve == "a_share"]
     assert built_dumb == ["div_lowvol", "star50"]
 
+
+def test_no_qdii_assets_and_layer1_binding_analysis():
+    """验证移除 QDII 后的资产构建、无 QDII 回测以及 L1 桶上限 vs 目标波动率绑定诊断一致性."""
+    noq_assets = build_otc_assets(
+        use_a_share_total_return_etf=True,
+        a_share_alpha_drift=0.02,
+        include_star50=True,
+        include_qdii=False,
+    )
+    keys = [a.key for a in noq_assets]
+    assert "nasdaq100" not in keys
+    assert "sp500" not in keys
+    assert all(a.sleeve != "qdii" for a in noq_assets)
+    assert "star50" in keys and "gold" in keys and "short_bond" in keys
+
+    # 构造去掉 QDII 的合成面板 (A股 + 黄金 + 利率债 + 短债)
+    full_assets = _mini_assets()
+    full_panel = _synthetic_panel(n=360, seed=55)
+    keep_idx = [i for i, a in enumerate(full_assets) if a.sleeve != "qdii"]
+    mini_noq = tuple(full_assets[i] for i in keep_idx)
+    panel_noq = PricePanel(
+        dates=list(full_panel.dates),
+        asset_keys=[full_panel.asset_keys[i] for i in keep_idx],
+        prices=full_panel.prices[:, keep_idx].copy(),
+        tradable=full_panel.tradable[:, keep_idx].copy(),
+    )
+    bt_start = panel_noq.dates[140]
+
+    # 情形 1: 高目标波动 (vol=20%) + A25/G25 < risk_cap=85% -> 桶上限 100% 先绑定, 波动目标 0% 绑定
+    cfg_cap_bound = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=0.20,
+        total_risk_cap=0.85,
+        sleeve_caps={"a_share": 0.25, "gold": 0.25},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.10,
+    )
+    res_cap = run_backtest(panel_noq, mini_noq, cfg_cap_bound, backtest_start=bt_start, stress_windows=())
+    bind_cap = analyze_layer1_binding(panel_noq, mini_noq, cfg_cap_bound, backtest_start=bt_start)
+    valid_exv = res_cap.ex_ante_vol[~np.isnan(res_cap.ex_ante_vol)]
+    assert bind_cap.review_count == len(valid_exv)
+    assert bind_cap.ex_ante_vol_mean == pytest.approx(float(np.mean(valid_exv)), abs=1e-12)
+    assert bind_cap.effective_sleeve_cap_sum == pytest.approx(0.50)
+    assert bind_cap.all_sleeves_capped_rate == pytest.approx(1.0)
+    assert bind_cap.total_risk_cap_bind_rate == pytest.approx(0.0)
+    assert bind_cap.vol_target_bind_count == 0
+    assert bind_cap.vol_target_bind_rate == 0.0
+    assert bind_cap.mean_binding_alpha is None
+    assert bind_cap.vol_bind_episodes == ()
+    assert bind_cap.pre_scale_risk_mean == pytest.approx(0.50, abs=1e-9)
+    assert bind_cap.post_scale_risk_mean == pytest.approx(0.50, abs=1e-9)
+
+    # 情形 2: 低目标波动 (vol=3%) -> 目标波动率频繁绑定, post_scale_risk < pre_scale_risk
+    cfg_vol_bound = StrategyConfig(
+        enable_trend_filter=False,
+        enable_circuit_breaker=False,
+        target_vol=0.03,
+        total_risk_cap=0.50,
+        sleeve_caps={"a_share": 0.25, "gold": 0.25},
+        max_single_asset_weight=0.35,
+        bond_base_weight=0.40,
+    )
+    bind_vol = analyze_layer1_binding(panel_noq, mini_noq, cfg_vol_bound, backtest_start=bt_start)
+    assert bind_vol.vol_target_bind_rate > 0.90
+    assert bind_vol.post_scale_risk_mean < bind_vol.pre_scale_risk_mean - 0.10
+    assert bind_vol.mean_binding_alpha is not None and bind_vol.mean_binding_alpha < 0.80
+    assert len(bind_vol.vol_bind_episodes) >= 1
